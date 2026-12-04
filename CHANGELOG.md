@@ -15,6 +15,9 @@ Notable changes are recorded from 0.5.0 onward.
 - Added the `runtime` module with a process-wide Tokio runtime for object storage requests. Applications install their own runtime with `runtime::init_with`, and Lightstream otherwise initialises a default multi-thread runtime on first use.
 - Object storage requests from `StorageReader` and `StorageWriter` run on the runtime current on the calling thread, or on the process runtime otherwise. Callers no longer enter a runtime first.
 - Added file reads over `http://` and `https://` paths behind the `https` feature. File readers accept these URLs in place of paths and read them through the object storage HTTP backend.
+- Added server-side TCP TLS under the `tls` feature. `TcpTransport::accept_tls`, `TcpTableReader::accept_tls` and `TcpTableWriter::accept_tls` accept a caller-supplied `rustls::ServerConfig`.
+- Added TLS for the sync WebSocket types under the `tls` feature: `connect_tls` and `accept_tls` on `SyncWebSocketTransport`, `SyncWebSocketTableReader` and `SyncWebSocketTableWriter`. The TLS connection runs through `rustls` without an async runtime, and its halves are the new `SyncTlsReadHalf` and `SyncTlsWriteHalf`.
+- Re-exported `rustls` and `rustls_pki_types` under the `tls` feature, for building client and server configurations with the versions Lightstream uses.
 
 ### Breaking Changes
 
@@ -27,6 +30,7 @@ Notable changes are recorded from 0.5.0 onward.
 
 ### Fixed
 
+- Corrected the TLS documentation for `WebSocketTableReader` and `WebSocketTableWriter`. Their `connect` methods reject `wss://` URLs with `io::ErrorKind::InvalidInput`. Use `connect_tls` with a caller-supplied `rustls::ClientConfig` for `wss://` connections.
 - `TableStreamWriter::finish` now writes the Stream protocol end-of-stream marker when no tables have been written. Empty streams previously didn't produce any bytes, which `TableReader` rejected as truncated.
 
 ## v0.8.0 27 Oct 2026

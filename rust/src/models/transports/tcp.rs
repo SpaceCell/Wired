@@ -6,11 +6,11 @@
 
 //! # TCP Transport
 //!
-//! Connection establishment for TCP in both peer roles. A connecting
-//! peer reaches a listening endpoint, and an accepting peer binds the
-//! endpoint and takes inbound connections from it. Either role
-//! resolves to the socket's read and write halves, ready for the byte
-//! streams, table writers, and protocol connections to wrap.
+//! Connects to TCP endpoints and accepts incoming connections.
+//!
+//! With the `tls` feature, [`TcpTransport::accept_tls`] accepts encrypted
+//! connections. TCP byte streams, table readers and table writers provide
+//! `connect_tls` constructors for outgoing TLS connections.
 
 use std::io;
 
@@ -21,9 +21,8 @@ use crate::traits::transport::Transport;
 
 /// TCP implementation of [`Transport`].
 ///
-/// Establishes plaintext connections. TLS-wrapped channels keep their
-/// dedicated `connect_tls` entry points on the byte stream and writer
-/// types.
+/// Establishes plaintext connections through the [`Transport`] contract, and
+/// accepts TLS connections through [`TcpTransport::accept_tls`].
 pub struct TcpTransport;
 
 impl TcpTransport {
@@ -43,6 +42,26 @@ impl TcpTransport {
     pub async fn accept(listener: &TcpListener) -> io::Result<(OwnedReadHalf, OwnedWriteHalf)> {
         let (stream, _) = listener.accept().await?;
         Ok(stream.into_split())
+    }
+
+    /// Accept a TCP connection, perform the server-side TLS handshake with
+    /// the supplied `rustls::ServerConfig`, and return the stream's read and
+    /// write halves.
+    ///
+    /// Returns an error if accepting the connection or completing the TLS
+    /// handshake fails.
+    #[cfg(feature = "tls")]
+    pub async fn accept_tls(
+        listener: &TcpListener,
+        config: std::sync::Arc<tokio_rustls::rustls::ServerConfig>,
+    ) -> io::Result<(
+        tokio::io::ReadHalf<tokio_rustls::server::TlsStream<TcpStream>>,
+        tokio::io::WriteHalf<tokio_rustls::server::TlsStream<TcpStream>>,
+    )> {
+        let (tcp, _) = listener.accept().await?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let tls = acceptor.accept(tcp).await?;
+        Ok(tokio::io::split(tls))
     }
 }
 

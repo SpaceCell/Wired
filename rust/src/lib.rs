@@ -508,6 +508,10 @@ pub mod models {
         #[cfg(feature = "websocket")]
         pub mod sync_websocket;
 
+        /// Sync TLS read and write halves over one `std::net::TcpStream`.
+        #[cfg(feature = "tls")]
+        pub mod sync_tls;
+
         /// QUIC byte stream adapter.
         #[cfg(feature = "quic")]
         pub mod quic;
@@ -599,6 +603,14 @@ pub mod utils;
 /// Internal test support
 #[cfg(test)]
 pub(crate) mod test_helpers;
+
+// Re-exports of the TLS crates in the public API. Callers build their
+// `rustls::ClientConfig`, `rustls::ServerConfig` and `ServerName` values
+// from these, keeping the versions matched with Lightstream's.
+#[cfg(feature = "tls")]
+pub use rustls_pki_types;
+#[cfg(feature = "tls")]
+pub use tokio_rustls::rustls;
 
 // Re-exports for Arrow FlatBuffers
 pub use crate::arrow::message::org::apache::arrow::flatbuf::Message as AFMessage;

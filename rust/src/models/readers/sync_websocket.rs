@@ -16,8 +16,12 @@
 //!
 //! ## Transport security
 //!
-//! Supports plaintext `ws://` connections. For `wss://` endpoints, use
-//! `WebSocketTableReader::connect_tls` with the `tls` feature.
+//! [`SyncWebSocketTableReader::connect`] and
+//! [`SyncWebSocketTableReader::accept`] run plaintext `ws://` connections.
+//! With the `tls` feature, [`SyncWebSocketTableReader::connect_tls`] and
+//! [`SyncWebSocketTableReader::accept_tls`] run `wss://` connections through
+//! `rustls`, with a `rustls::ClientConfig` or `rustls::ServerConfig` supplied
+//! by the caller. No default root store is bundled.
 //!
 //! ## Continuous streaming
 //!
@@ -42,6 +46,9 @@
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+
+#[cfg(feature = "tls")]
+use tokio_rustls::rustls::{ClientConfig, ServerConfig};
 
 use minarrow::{Field, SuperTable, Table, Vec64};
 
@@ -89,6 +96,50 @@ impl SyncWebSocketTableReader {
     /// connections. Uses `IPCMessageProtocol::Stream`.
     pub fn accept(listener: &TcpListener, limits: Option<DecodeLimits>) -> io::Result<Self> {
         let (_path, read_half, write_half) = SyncWebSocketTransport::accept(listener)?;
+        Ok(Self::from_halves(
+            read_half,
+            write_half,
+            IPCMessageProtocol::Stream,
+            limits,
+        ))
+    }
+
+    /// Connect to a `wss://` server streaming Arrow IPC and return a table
+    /// reader over the TLS connection.
+    ///
+    /// The TLS handshake runs with the supplied `rustls::ClientConfig`, and
+    /// the server name verified against the certificate is the URL's host.
+    /// Certificate and server name verification failures return
+    /// `io::ErrorKind::InvalidData`. Uses `IPCMessageProtocol::Stream`.
+    #[cfg(feature = "tls")]
+    pub fn connect_tls(
+        url: &str,
+        config: Arc<ClientConfig>,
+        limits: Option<DecodeLimits>,
+    ) -> io::Result<Self> {
+        let (read_half, write_half) = SyncWebSocketTransport::connect_tls(url, config)?;
+        Ok(Self::from_client_halves(
+            read_half,
+            write_half,
+            IPCMessageProtocol::Stream,
+            limits,
+        ))
+    }
+
+    /// Accept the next inbound connection, terminate TLS with the supplied
+    /// `rustls::ServerConfig`, run the server upgrade handshake, and return a
+    /// table reader over it.
+    ///
+    /// Serves the accepting peer role, as [`Self::accept`] does for plaintext
+    /// connections. Peers that do not complete the TLS handshake, including
+    /// plaintext clients, return `io::ErrorKind::InvalidData`.
+    #[cfg(feature = "tls")]
+    pub fn accept_tls(
+        listener: &TcpListener,
+        config: Arc<ServerConfig>,
+        limits: Option<DecodeLimits>,
+    ) -> io::Result<Self> {
+        let (_path, read_half, write_half) = SyncWebSocketTransport::accept_tls(listener, config)?;
         Ok(Self::from_halves(
             read_half,
             write_half,

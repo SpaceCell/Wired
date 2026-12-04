@@ -138,6 +138,25 @@ impl TcpTableWriter {
         let (_read_half, write_half) = tokio::io::split(tls);
         Ok(TcpWriteHalf::Tls(Box::new(write_half)))
     }
+
+    /// Accept a TLS connection using the supplied `rustls::ServerConfig`
+    /// and prepare to write an Arrow IPC stream. Pass `None` for
+    /// `compression` to write uncompressed batches.
+    ///
+    /// Returns an error if accepting the connection, completing the TLS
+    /// handshake, or initialising the writer fails.
+    #[cfg(feature = "tls")]
+    pub async fn accept_tls(
+        listener: &TcpListener,
+        config: std::sync::Arc<tokio_rustls::rustls::ServerConfig>,
+        schema: Vec<Field>,
+        compression: Option<Compression>,
+    ) -> io::Result<Self> {
+        let (_read_half, write_half) = TcpTransport::accept_tls(listener, config).await?;
+        let half = TcpWriteHalf::Tls(Box::new(write_half));
+        let sink = TableSink64::new(half, schema, IPCMessageProtocol::Stream, compression)?;
+        Ok(Self { sink })
+    }
 }
 
 impl IPCTransportWriter for TcpTableWriter {

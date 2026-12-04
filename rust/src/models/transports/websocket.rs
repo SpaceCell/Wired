@@ -249,7 +249,7 @@ pub(crate) fn split_url(url: &str) -> (&str, &str) {
 
 /// The host section of an authority, without port or brackets.
 #[cfg(feature = "tls")]
-fn host_of(authority: &str) -> &str {
+pub(crate) fn host_of(authority: &str) -> &str {
     let host = authority
         .rsplit_once(':')
         .map(|(host, _port)| host)

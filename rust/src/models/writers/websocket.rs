@@ -16,16 +16,13 @@
 //!
 //! ## Security
 //!
-//! The transport is whatever the URL scheme says: `ws://` is plaintext,
-//! `wss://` runs the connection through tokio-tungstenite's bundled rustls
-//! integration (webpki-roots verifier). Build with the `tls` feature so
-//! that integration is compiled in.
-//!
-//! For pinned roots, a custom verifier, or client-auth keys, use
-//! [`WebSocketTableWriter::connect_tls`] - it takes an
-//! `Arc<rustls::ClientConfig>` directly and bypasses the bundled
-//! verifier. The library does not enforce a transport policy; if a
-//! deployment requires TLS, that is the caller's deployment decision.
+//! [`WebSocketTableWriter::connect`] accepts plaintext `ws://` URLs and
+//! returns `io::ErrorKind::InvalidInput` for `wss://` URLs. Enable the
+//! `tls` feature and use [`WebSocketTableWriter::connect_tls`] for `wss://`
+//! connections. The caller supplies a `rustls::ClientConfig` that controls
+//! certificate verification and client authentication. Lightstream ships
+//! without a default root store. Servers can accept TLS connections with
+//! `WebSocketTransport::accept_tls`.
 
 use std::io;
 use std::pin::Pin;

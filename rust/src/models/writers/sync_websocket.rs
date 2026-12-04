@@ -26,9 +26,12 @@
 //!
 //! ## Security
 //!
-//! The sync transport is plaintext `ws://`. For `wss://` endpoints, see the
-//! async `WebSocketTableWriter::connect_tls`, available with the `tls`
-//! feature.
+//! [`SyncWebSocketTableWriter::connect`] and
+//! [`SyncWebSocketTableWriter::accept`] run plaintext `ws://` connections.
+//! With the `tls` feature, [`SyncWebSocketTableWriter::connect_tls`] and
+//! [`SyncWebSocketTableWriter::accept_tls`] run `wss://` connections through
+//! `rustls`, with a `rustls::ClientConfig` or `rustls::ServerConfig` supplied
+//! by the caller. No default root store is bundled.
 //!
 //! [`WebSocketTableWriter`]: crate::models::writers::websocket::WebSocketTableWriter
 //! [`SyncTableSink`]: crate::models::sinks::sync_table_sink::SyncTableSink
@@ -36,8 +39,12 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
+#[cfg(feature = "tls")]
+use std::sync::Arc;
 
 use minarrow::{Field, Table, TableV, Vec64};
+#[cfg(feature = "tls")]
+use tokio_rustls::rustls::{ClientConfig, ServerConfig};
 
 use crate::compression::Compression;
 use crate::models::sinks::sync_table_sink::SyncTableSink;
@@ -91,6 +98,47 @@ impl SyncWebSocketTableWriter {
         compression: Option<Compression>,
     ) -> io::Result<Self> {
         let (_path, read_half, write_half) = SyncWebSocketTransport::accept(listener)?;
+        Ok(Self::from_halves(read_half, write_half, schema, compression))
+    }
+
+    /// Connect to a `wss://` server and prepare to write Arrow IPC tables over
+    /// the TLS connection. Pass `None` for `compression` to write
+    /// uncompressed batches.
+    ///
+    /// The TLS handshake runs with the supplied `rustls::ClientConfig`, and
+    /// the server name verified against the certificate is the URL's host.
+    /// Certificate and server name verification failures return
+    /// `io::ErrorKind::InvalidData`. Frames are masked, as RFC 6455 requires
+    /// of the connecting peer.
+    #[cfg(feature = "tls")]
+    pub fn connect_tls(
+        url: &str,
+        config: Arc<ClientConfig>,
+        schema: Vec<Field>,
+        compression: Option<Compression>,
+    ) -> io::Result<Self> {
+        let (_read_half, write_half) = SyncWebSocketTransport::connect_tls(url, config)?;
+        let boxed: WsSyncWrite = Box::new(write_half);
+        let (_shared, ws_write) = SyncWsWrite::new_client(boxed);
+        let sink = SyncTableSink::new(ws_write, schema, compression);
+        Ok(Self { sink })
+    }
+
+    /// Accept the next inbound connection, terminate TLS with the supplied
+    /// `rustls::ServerConfig`, run the server upgrade handshake, and prepare
+    /// to write Arrow IPC tables to it.
+    ///
+    /// Serves the accepting peer role, as [`Self::accept`] does for plaintext
+    /// connections. Peers that do not complete the TLS handshake, including
+    /// plaintext clients, return `io::ErrorKind::InvalidData`.
+    #[cfg(feature = "tls")]
+    pub fn accept_tls(
+        listener: &TcpListener,
+        config: Arc<ServerConfig>,
+        schema: Vec<Field>,
+        compression: Option<Compression>,
+    ) -> io::Result<Self> {
+        let (_path, read_half, write_half) = SyncWebSocketTransport::accept_tls(listener, config)?;
         Ok(Self::from_halves(read_half, write_half, schema, compression))
     }
 
