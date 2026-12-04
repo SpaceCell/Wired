@@ -193,6 +193,8 @@ The Lightstream protocol automatically provides total ordering across fanned out
 
 Enable the `tls` feature for TCP, WebSocket and HTTP/2. QUIC and WebTransport include TLS at the protocol level.
 
+TCP, WebSocket and HTTP/2 support client and server TLS, including blocking WebSocket connections. Use `lightstream::rustls` to build a `ClientConfig` or `ServerConfig`. Configure trusted roots in the client configuration.
+
 ```rust
 let writer = TcpTableWriter::connect_tls(
     "api.example.com:9443",

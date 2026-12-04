@@ -142,6 +142,22 @@ impl TcpTableReader {
         );
         Ok(Self { inner })
     }
+
+    /// Accept a TLS connection using the supplied `rustls::ServerConfig`
+    /// and read Arrow IPC stream messages with a 64 KiB buffer.
+    ///
+    /// Returns an error if accepting the connection or completing the TLS
+    /// handshake fails.
+    #[cfg(feature = "tls")]
+    pub async fn accept_tls(
+        listener: &TcpListener,
+        config: std::sync::Arc<tokio_rustls::rustls::ServerConfig>,
+        limits: Option<DecodeLimits>,
+    ) -> io::Result<Self> {
+        let (read_half, _write_half) = TcpTransport::accept_tls(listener, config).await?;
+        let stream = TcpByteStream::from_tls_read_half(read_half, BufferChunkSize::Http);
+        Ok(Self::from_stream(stream, IPCMessageProtocol::Stream, limits))
+    }
 }
 
 impl IPCTransportReader for TcpTableReader {
