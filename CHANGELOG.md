@@ -18,6 +18,7 @@ Notable changes are recorded from 0.5.0 onward.
 - Added server-side TCP TLS under the `tls` feature. `TcpTransport::accept_tls`, `TcpTableReader::accept_tls` and `TcpTableWriter::accept_tls` accept a caller-supplied `rustls::ServerConfig`.
 - Added TLS for the sync WebSocket types under the `tls` feature: `connect_tls` and `accept_tls` on `SyncWebSocketTransport`, `SyncWebSocketTableReader` and `SyncWebSocketTableWriter`. The TLS connection runs through `rustls` without an async runtime, and its halves are the new `SyncTlsReadHalf` and `SyncTlsWriteHalf`.
 - Re-exported `rustls` and `rustls_pki_types` under the `tls` feature, for building client and server configurations with the versions Lightstream uses.
+- Arrow IPC readers share categorical dictionaries across record batches within a stream or file.
 
 ### Breaking Changes
 
@@ -27,9 +28,11 @@ Notable changes are recorded from 0.5.0 onward.
 - Renamed `TableStreamEncoder` to `TableEncoder`.
 - Renamed `models::decoders::ipc::table_stream_decoder` to `models::decoders::ipc::table_decoder`.
 - Renamed `models::encoders::ipc::table_stream` to `models::encoders::ipc::table_encoder`.
+- `ArrowIpcCodec::dicts()` returns `&IpcDictionaries`. The low-level Arrow IPC decoding functions accept `IpcDictionaries` by reference. On Minarrow categorical arrays, use the `dictionary` field to access the shared dictionary and `unique_values()` to read its values.
 
 ### Fixed
 
+- Arrow IPC readers resolve dictionaries by schema ID and map indices for duplicate dictionary values to a single category code.
 - Corrected the TLS documentation for `WebSocketTableReader` and `WebSocketTableWriter`. Their `connect` methods reject `wss://` URLs with `io::ErrorKind::InvalidInput`. Use `connect_tls` with a caller-supplied `rustls::ClientConfig` for `wss://` connections.
 - `TableStreamWriter::finish` now writes the Stream protocol end-of-stream marker when no tables have been written. Empty streams previously didn't produce any bytes, which `TableReader` rejected as truncated.
 

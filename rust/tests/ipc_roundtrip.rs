@@ -251,19 +251,19 @@ mod integration {
             .enumerate()
             .filter_map(|(i, col)| match &col.array {
                 Array::TextArray(TextArray::Categorical32(arr)) => {
-                    Some((i as i64, arr.unique_values.clone()))
+                    Some((i as i64, arr.unique_values().iter().cloned().collect::<Vec64<String>>()))
                 }
                 #[cfg(feature = "default_categorical_8")]
                 Array::TextArray(TextArray::Categorical8(arr)) => {
-                    Some((i as i64, arr.unique_values.clone()))
+                    Some((i as i64, arr.unique_values().iter().cloned().collect::<Vec64<String>>()))
                 }
                 #[cfg(feature = "extended_categorical")]
                 Array::TextArray(TextArray::Categorical16(arr)) => {
-                    Some((i as i64, arr.unique_values.clone()))
+                    Some((i as i64, arr.unique_values().iter().cloned().collect::<Vec64<String>>()))
                 }
                 #[cfg(feature = "extended_categorical")]
                 Array::TextArray(TextArray::Categorical64(arr)) => {
-                    Some((i as i64, arr.unique_values.clone()))
+                    Some((i as i64, arr.unique_values().iter().cloned().collect::<Vec64<String>>()))
                 }
                 _ => None,
             })
@@ -725,14 +725,14 @@ mod integration {
                         &mut table_with_dict.cols[3].array
                     {
                         let cat_arr = Arc::make_mut(cat_arr);
-                        cat_arr.unique_values = Vec64::from(uniqs);
+                        cat_arr.dictionary = Dictionary::from_values(uniqs);
                     }
                     #[cfg(feature = "default_categorical_8")]
                     if let Array::TextArray(TextArray::Categorical8(cat_arr)) =
                         &mut table_with_dict.cols[3].array
                     {
                         let cat_arr = Arc::make_mut(cat_arr);
-                        cat_arr.unique_values = Vec64::from(uniqs);
+                        cat_arr.dictionary = Dictionary::from_values(uniqs);
                     }
                     write_stream_tables_to_file(&path, &[table_with_dict], &schema)
                         .await
