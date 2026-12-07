@@ -762,73 +762,76 @@ mod integration {
         assert_eq!(roundtripped, table); // derives PartialEq so includes masks
     }
 
-    /// Every `Dt` variant that the IPC schema supports, covering each clock
+    /// Every `ArrowType` variant that the IPC schema supports, covering each clock
     /// unit and timezone form.
     #[cfg(feature = "datetime")]
-    fn ipc_temporal_dtypes() -> Vec<Dt> {
+    fn ipc_temporal_dtypes() -> Vec<ArrowType> {
         let units = [
             TimeUnit::Seconds,
             TimeUnit::Milliseconds,
             TimeUnit::Microseconds,
             TimeUnit::Nanoseconds,
         ];
-        let mut dtypes = vec![Dt::Date32, Dt::Date64];
+        let mut dtypes = vec![ArrowType::Date32, ArrowType::Date64];
         for unit in units {
-            dtypes.push(Dt::Time32(unit));
-            dtypes.push(Dt::Time64(unit));
-            dtypes.push(Dt::Duration64(unit));
-            dtypes.push(Dt::Timestamp(unit, None));
-            dtypes.push(Dt::Timestamp(unit, Some("UTC".to_string())));
-            dtypes.push(Dt::Timestamp(unit, Some("America/New_York".to_string())));
+            dtypes.push(ArrowType::Time32(unit));
+            dtypes.push(ArrowType::Time64(unit));
+            dtypes.push(ArrowType::Duration64(unit));
+            dtypes.push(ArrowType::Timestamp(unit, None));
+            dtypes.push(ArrowType::Timestamp(unit, Some("UTC".to_string())));
+            dtypes.push(ArrowType::Timestamp(unit, Some("America/New_York".to_string())));
         }
         dtypes
     }
 
     /// One nullable column of the given temporal type, with a null at row 1.
     #[cfg(feature = "datetime")]
-    fn temporal_table(dtype: &Dt) -> Table {
+    fn temporal_table(dtype: &ArrowType) -> Table {
         let mask = {
             let mut m = Bitmask::new_set_all(4, true);
             m.set_false(1);
             m
         };
+        let unit = match dtype {
+            ArrowType::Date32 => TimeUnit::Days,
+            ArrowType::Date64 => TimeUnit::Milliseconds,
+            ArrowType::Time32(unit)
+            | ArrowType::Time64(unit)
+            | ArrowType::Duration32(unit)
+            | ArrowType::Duration64(unit)
+            | ArrowType::Timestamp(unit, _) => *unit,
+            other => panic!("unexpected test dtype {other:?}"),
+        };
         let array = match dtype {
-            Dt::Date32 | Dt::Time32(_) | Dt::Duration32(_) => {
+            ArrowType::Date32 | ArrowType::Time32(_) | ArrowType::Duration32(_) => {
                 Array::from_datetime_i32(DatetimeArray::from_vec64(
                     Vec64::from_slice(&[19_000, 0, -5, 86_399]),
                     Some(mask),
-                    dtype.clone(),
+                    Some(unit),
                 ))
             }
             _ => Array::from_datetime_i64(DatetimeArray::from_vec64(
                 Vec64::from_slice(&[1_782_999_000_000_000_000, 0, -1, 1]),
                 Some(mask),
-                dtype.clone(),
+                Some(unit),
             )),
         };
         let col = FieldArray::new(
-            Field::new("t", ArrowType::DateTime(dtype.clone()), true, None),
+            Field::new("t", dtype.clone(), true, None),
             array,
         );
         Table::new("temporal".to_string(), Some(vec![col]))
     }
 
-    /// Asserts that the decoded column keeps the field type and the array's
-    /// own `Dt`, including unit and timezone.
+    /// Check the field type, array unit, values and nulls after decoding.
     #[cfg(feature = "datetime")]
-    fn assert_temporal_roundtrip(got: &Table, want: &Table, dtype: &Dt, via: &str) {
+    fn assert_temporal_roundtrip(got: &Table, want: &Table, dtype: &ArrowType, via: &str) {
         assert_eq!(got.n_rows, want.n_rows, "{dtype:?} via {via}");
         assert_eq!(
             got.cols[0].field.dtype,
-            ArrowType::DateTime(dtype.clone()),
+            dtype.clone(),
             "{dtype:?} field dtype via {via}"
         );
-        let got_dtype = match &got.cols[0].array {
-            Array::TemporalArray(TemporalArray::Datetime32(a)) => a.dtype.clone(),
-            Array::TemporalArray(TemporalArray::Datetime64(a)) => a.dtype.clone(),
-            other => panic!("{dtype:?} via {via} decoded as {other:?}"),
-        };
-        assert_eq!(&got_dtype, dtype, "{dtype:?} array dtype via {via}");
         assert_eq!(got.cols[0].array, want.cols[0].array, "{dtype:?} values via {via}");
     }
 
@@ -893,14 +896,14 @@ mod integration {
             Some(vec![FieldArray::new(
                 Field::new(
                     "t",
-                    ArrowType::DateTime(Dt::Interval(IntervalUnit::DaysTime)),
+                    ArrowType::Interval(IntervalUnit::DaysTime),
                     false,
                     None,
                 ),
                 Array::from_int32(IntegerArray::from_vec64(Vec64::from_slice(&[1, 2]), None)),
             )]),
         );
-        for table in [temporal_table(&Dt::Duration32(TimeUnit::Seconds)), interval] {
+        for table in [temporal_table(&ArrowType::Duration32(TimeUnit::Seconds)), interval] {
             let schema: Vec<Field> = table.cols.iter().map(|c| c.field.as_ref().clone()).collect();
             let dir = tempdir().unwrap();
             let file = tokio::fs::File::create(dir.path().join("rejected.arrow"))

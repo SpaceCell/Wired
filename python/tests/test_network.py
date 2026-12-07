@@ -200,6 +200,25 @@ def test_stdio_text_streaming_formats():
         ls.write("stdio:", format="parquet")
 
 
+def test_stdio_writes_one_json_record_per_line():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import lightstream as ls, pyarrow as pa\n"
+            "w = ls.write('stdio:', format='json')\n"
+            "w.write(pa.table({'v': [1, 2]}))\n"
+            "w.write(pa.table({'v': [3]}))\n"
+            "w.close()\n",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ['{"v":1}', '{"v":2}', '{"v":3}']
+
+
 def test_connection_refused_raises():
     with pytest.raises(ls.LightstreamError):
         ls.read("tcp://127.0.0.1:9")

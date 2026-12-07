@@ -117,3 +117,62 @@ pub enum WriterState {
     /// Writer closed, no further messages may be written.
     Closed,
 }
+
+/// Table formats supported by Lightstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// Arrow IPC.
+    Ipc,
+    /// Apache Parquet.
+    Parquet,
+    /// Comma-separated text.
+    Csv,
+    /// JSON. Stdio uses newline-delimited JSON.
+    Json,
+}
+
+impl Format {
+    /// Parse a format name.
+    ///
+    /// Accepts `ipc`, `arrow` and `feather` for Arrow IPC, `parquet`, `csv`
+    /// and `json`. Returns `None` for any other name.
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name {
+            "ipc" | "arrow" | "feather" => Some(Format::Ipc),
+            "parquet" => Some(Format::Parquet),
+            "csv" => Some(Format::Csv),
+            "json" => Some(Format::Json),
+            _ => None,
+        }
+    }
+
+    /// Infer the format from a file extension.
+    ///
+    /// Accepts `arrow`, `ipc` and `feather` for Arrow IPC, `parquet` and `pq`,
+    /// `csv`, and `json`, `jsonl` and `ndjson`. Returns `None` for any other
+    /// or missing extension.
+    pub fn infer(path: &std::path::Path) -> Option<Self> {
+        match path.extension()?.to_str()? {
+            "arrow" | "ipc" | "feather" => Some(Format::Ipc),
+            "parquet" | "pq" => Some(Format::Parquet),
+            "csv" => Some(Format::Csv),
+            "json" | "jsonl" | "ndjson" => Some(Format::Json),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "datetime")]
+pub(crate) fn temporal_unit(dtype: &minarrow::ArrowType) -> Option<minarrow::TimeUnit> {
+    use minarrow::{ArrowType, TimeUnit};
+    match dtype {
+        ArrowType::Date32 => Some(TimeUnit::Days),
+        ArrowType::Date64 => Some(TimeUnit::Milliseconds),
+        ArrowType::Time32(unit)
+        | ArrowType::Time64(unit)
+        | ArrowType::Timestamp(unit, _)
+        | ArrowType::Duration32(unit)
+        | ArrowType::Duration64(unit) => Some(*unit),
+        _ => None,
+    }
+}

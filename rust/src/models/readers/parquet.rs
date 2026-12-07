@@ -64,7 +64,7 @@ use minarrow::{
 #[cfg(feature = "decimal")]
 use minarrow::DecimalArray;
 #[cfg(feature = "datetime")]
-use minarrow::{DatetimeArray, Dt, TemporalArray};
+use minarrow::{DatetimeArray, TemporalArray};
 
 /// Build the logical type for a schema element.
 ///
@@ -670,19 +670,19 @@ fn decode_column(
 
         // temporal. DATE and TIME(MILLIS) are INT32, every other unit INT64.
         #[cfg(feature = "datetime")]
-        ArrowType::DateTime(dt @ (Dt::Date32 | Dt::Time32(_))) => Array::TemporalArray(
+        dt @ (ArrowType::Date32 | ArrowType::Time32(_)) => Array::TemporalArray(
             TemporalArray::Datetime32(Arc::new(DatetimeArray {
                 data: decode_datetime32_plain(buf)?.into(),
                 null_mask: mask,
-                dtype: dt.clone(),
+                time_unit: crate::enums::temporal_unit(dt).unwrap_or_default(),
             })),
         ),
         #[cfg(feature = "datetime")]
-        ArrowType::DateTime(dt @ (Dt::Timestamp(_, _) | Dt::Time64(_))) => {
+        dt @ (ArrowType::Timestamp(_, _) | ArrowType::Time64(_)) => {
             Array::TemporalArray(TemporalArray::Datetime64(Arc::new(DatetimeArray {
                 data: decode_datetime64_plain(buf)?.into(),
                 null_mask: mask,
-                dtype: dt.clone(),
+                time_unit: crate::enums::temporal_unit(dt).unwrap_or_default(),
             })))
         }
 
