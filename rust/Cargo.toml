@@ -407,3 +407,8 @@ path = "examples/parquet/file_io.rs"
 [[example]]
 name = "tlv_protocol"
 path = "examples/tlv/protocol.rs"
+
+[[test]]
+name = "stdio_text_formats"
+harness = false
+required-features = ["stdio", "csv", "json"]

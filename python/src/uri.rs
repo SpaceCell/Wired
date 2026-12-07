@@ -14,7 +14,6 @@
 #[cfg(unix)]
 use std::fs;
 use std::io;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use lightstream::compression::Compression;
@@ -24,6 +23,7 @@ use lightstream::error::IoError;
 use lightstream::models::decoders::csv::CsvDecodeOptions;
 use lightstream::models::decoders::json::JsonDecodeOptions;
 use lightstream::models::encoders::csv::CsvEncodeOptions;
+use lightstream::enums::Format;
 use lightstream::models::encoders::json::{JsonEncodeOptions, JsonFormat};
 use lightstream::models::readers::chunked::arrow::ChunkedArrowReader;
 use lightstream::models::readers::chunked::csv::{ChunkedCsvReadOptions, ChunkedCsvReader};
@@ -79,40 +79,13 @@ const MMAP_DEFAULT_THRESHOLD: u64 = 64 * 1024 * 1024;
 /// Default row count per decoded batch for the CSV and JSON readers.
 const TEXT_BATCH_SIZE: usize = 65_536;
 
-/// File formats resolvable from a name or a path extension.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Format {
-    Ipc,
-    Parquet,
-    Csv,
-    Json,
-}
-
-impl Format {
-    /// Resolves a format from the `format` argument.
-    fn from_name(name: &str) -> PyResult<Format> {
-        match name {
-            "ipc" | "arrow" | "feather" => Ok(Format::Ipc),
-            "parquet" => Ok(Format::Parquet),
-            "csv" => Ok(Format::Csv),
-            "json" => Ok(Format::Json),
-            other => Err(PyValueError::new_err(format!(
-                "unknown format '{}', expected one of ipc, parquet, csv, json",
-                other
-            ))),
-        }
-    }
-
-    /// Resolves a format from a path extension.
-    fn from_path(path: &Path) -> Option<Format> {
-        match path.extension()?.to_str()? {
-            "arrow" | "ipc" | "feather" => Some(Format::Ipc),
-            "parquet" | "pq" => Some(Format::Parquet),
-            "csv" => Some(Format::Csv),
-            "json" | "jsonl" | "ndjson" => Some(Format::Json),
-            _ => None,
-        }
-    }
+fn resolve_format_name(name: &str) -> PyResult<Format> {
+    Format::parse_name(name).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "unknown format '{}', expected one of ipc, parquet, csv, json",
+            name
+        ))
+    })
 }
 
 /// The wire protocol arm the `protocol` argument selects. `None` means a
@@ -294,8 +267,8 @@ fn reject_format_args_on_wire(
 /// extension.
 fn resolve_format(path: &Path, format: Option<&str>) -> PyResult<Format> {
     match format {
-        Some(name) => Format::from_name(name),
-        None => Format::from_path(path).ok_or_else(|| {
+        Some(name) => resolve_format_name(name),
+        None => Format::infer(path).ok_or_else(|| {
             FormatError::new_err(format!(
                 "cannot infer a format from '{}', pass format=...",
                 path.display()
@@ -479,18 +452,19 @@ pub fn resolve_source(
             )));
         }
         (Endpoint::Stdio, WireProtocol::None) if format.is_some() => {
-            let text_format = Format::from_name(format.expect("checked above"))?;
-            if text_format != Format::Csv {
-                return Err(FormatError::new_err(
-                    "text streaming over stdio supports the csv format",
-                ));
-            }
+            let text_format = resolve_format_name(format.expect("checked above"))?;
             if parallel > 0 {
                 return Err(TransportError::new_err("stdio has no parallel form"));
             }
             if mmap.is_some() || out_of_core || base.is_some() {
                 return Err(PyValueError::new_err(
                     "mmap, out_of_core, and base apply to file sources",
+                ));
+            }
+            let batch_size = batch_size.unwrap_or(TEXT_BATCH_SIZE);
+            if text_format != Format::Csv {
+                return Err(FormatError::new_err(
+                    "text input over stdio supports the csv format",
                 ));
             }
             let mut options = CsvDecodeOptions::default();
@@ -500,12 +474,10 @@ pub fn resolve_source(
             if let Some(h) = header {
                 options.has_header = h;
             }
-            let reader = CsvReader::from_reader(
-                BufReader::new(io::stdin()),
-                options,
-                batch_size.unwrap_or(TEXT_BATCH_SIZE),
-            );
-            return Ok(input::Source::File(input::FileIO::CsvStdio { reader }));
+            let reader = StdinTableReader::csv(options, batch_size);
+            return Ok(input::Source::Stream(input::Protocol::Arrow(
+                input::ArrowIO::Stdio(reader),
+            )));
         }
         (endpoint, wire_protocol) => {
             reject_format_args_on_wire(
@@ -612,7 +584,7 @@ pub fn resolve_source(
                                 };
                                 runtime()
                                     .block_on(async {
-                                        let (read_half, write_half) =
+                                        let (_, read_half, write_half) =
                                             WebSocketTransport::accept(&listener).await?;
                                         let (shared_writer, _ws_write) =
                                             WsWrite::new(write_half);
@@ -645,7 +617,7 @@ pub fn resolve_source(
                                 };
                                 runtime()
                                     .block_on(async {
-                                        let (recv_read, mut send_write) =
+                                        let (_, recv_read, mut send_write) =
                                             HttpTransport::accept(&listener).await?;
                                         send_write.shutdown().await?;
                                         Ok::<_, io::Error>(LightstreamReader::new(
@@ -712,7 +684,7 @@ pub fn resolve_source(
                                 ))?;
                                 runtime()
                                     .block_on(async {
-                                        let (recv, _send) =
+                                        let (_, recv, _send) =
                                             WebTransport::accept(&listener).await?;
                                         Ok::<_, io::Error>(LightstreamReader::new(recv, None))
                                     })
@@ -747,7 +719,7 @@ pub fn resolve_source(
                                 };
                                 runtime()
                                     .block_on(async {
-                                        let (read_half, write_half) =
+                                        let (_, read_half, write_half) =
                                             WebSocketTransport::accept_tls(&listener, config)
                                                 .await?;
                                         let (shared_writer, _ws_write) =
@@ -789,7 +761,7 @@ pub fn resolve_source(
                                 };
                                 runtime()
                                     .block_on(async {
-                                        let (recv_read, mut send_write) =
+                                        let (_, recv_read, mut send_write) =
                                             HttpTransport::accept_tls(&listener, config).await?;
                                         send_write.shutdown().await?;
                                         Ok::<_, io::Error>(LightstreamReader::new(
@@ -875,7 +847,7 @@ pub fn resolve_source(
                                     listeners::wss(url.as_str())?
                                 };
                                 runtime().block_on(async {
-                                    let (read_half, write_half) =
+                                    let (_, read_half, write_half) =
                                         WebSocketTransport::accept_tls(&listener, config).await?;
                                     Ok(WebSocketTableReader::from_halves(
                                         read_half,
@@ -921,7 +893,7 @@ pub fn resolve_source(
                                     listeners::https(url.as_str())?
                                 };
                                 runtime().block_on(async {
-                                    let (recv_read, send_write) =
+                                    let (_, recv_read, send_write) =
                                         HttpTransport::accept_tls(&listener, config).await?;
                                     HttpTableReader::from_exchange(recv_read, send_write, None)
                                         .await
@@ -980,7 +952,7 @@ pub fn resolve_source(
                                     Path::new(key),
                                 ))?;
                                 runtime().block_on(async {
-                                    let (recv, _send) = WebTransport::accept(&listener).await?;
+                                    let (_, recv, _send) = WebTransport::accept(&listener).await?;
                                     Ok(WebTransportTableReader::from_recv(recv, None))
                                 })
                             } else {
@@ -1048,7 +1020,7 @@ pub fn resolve_source(
         path.is_dir()
     };
     if chunk_set {
-        let named_format = format.map(Format::from_name).transpose()?;
+        let named_format = format.map(resolve_format_name).transpose()?;
         let (base, chunk_format) = match (base, named_format) {
             (Some(base), Some(format)) => (base.to_string(), format),
             _ => infer_chunk_base(&path, named_format, base)?,
@@ -1214,7 +1186,7 @@ pub fn resolve_target(
             )));
         }
         (Endpoint::Stdio, WireProtocol::None) if format.is_some() => {
-            let text_format = Format::from_name(format.expect("checked above"))?;
+            let text_format = resolve_format_name(format.expect("checked above"))?;
             if parallel > 0 {
                 return Err(TransportError::new_err("stdio has no parallel form"));
             }
@@ -1223,16 +1195,16 @@ pub fn resolve_target(
                     "compression applies to the ipc and parquet formats only",
                 ));
             }
+            let mut csv = CsvEncodeOptions::default();
+            let mut json = JsonEncodeOptions::default();
             match text_format {
                 Format::Csv => {
-                    let mut options = CsvEncodeOptions::default();
                     if let Some(d) = resolve_delimiter(delimiter)? {
-                        options.delimiter = d;
+                        csv.delimiter = d;
                     }
                     if let Some(h) = header {
-                        options.write_header = h;
+                        csv.write_header = h;
                     }
-                    return Ok(output::Target::File(output::FileIO::CsvStdio { options }));
                 }
                 Format::Json => {
                     if delimiter.is_some() || header.is_some() {
@@ -1240,11 +1212,7 @@ pub fn resolve_target(
                             "delimiter and header apply to the csv format only",
                         ));
                     }
-                    let options = JsonEncodeOptions {
-                        format: JsonFormat::Ndjson,
-                        ..JsonEncodeOptions::default()
-                    };
-                    return Ok(output::Target::File(output::FileIO::JsonStdio { options }));
+                    json.format = JsonFormat::Ndjson;
                 }
                 Format::Ipc | Format::Parquet => {
                     return Err(FormatError::new_err(
@@ -1252,6 +1220,15 @@ pub fn resolve_target(
                     ));
                 }
             }
+            return Ok(output::Target::Stream(output::Protocol::Arrow(
+                output::ArrowIO::Stdio {
+                    format: text_format,
+                    compression: None,
+                    csv,
+                    json,
+                    writer: None,
+                },
+            )));
         }
         (endpoint, wire_protocol) => {
             reject_format_args_on_wire(format, delimiter, header, None, None, false, None)?;
@@ -1349,7 +1326,7 @@ pub fn resolve_target(
                                 };
                                 runtime()
                                     .block_on(async {
-                                        let (_read_half, write_half) =
+                                        let (_, _read_half, write_half) =
                                             WebSocketTransport::accept(&listener).await?;
                                         let (_shared_writer, ws_write) =
                                             WsWrite::new(write_half);
@@ -1383,7 +1360,7 @@ pub fn resolve_target(
                                 };
                                 runtime()
                                     .block_on(async {
-                                        let (mut recv_read, send_write) =
+                                        let (_, mut recv_read, send_write) =
                                             HttpTransport::accept(&listener).await?;
                                         tokio::spawn(async move {
                                             let _ = copy(&mut recv_read, &mut sink()).await;
@@ -1454,7 +1431,7 @@ pub fn resolve_target(
                                 ))?;
                                 runtime()
                                     .block_on(async {
-                                        let (_recv, send) =
+                                        let (_, _recv, send) =
                                             WebTransport::accept(&listener).await?;
                                         Ok::<_, io::Error>(LightstreamWriter::new(
                                             Box::new(send) as _,
@@ -1489,7 +1466,7 @@ pub fn resolve_target(
                                 };
                                 runtime()
                                     .block_on(async {
-                                        let (_read_half, write_half) =
+                                        let (_, _read_half, write_half) =
                                             WebSocketTransport::accept_tls(&listener, config)
                                                 .await?;
                                         let (_shared_writer, ws_write) =
@@ -1532,7 +1509,7 @@ pub fn resolve_target(
                                 };
                                 runtime()
                                     .block_on(async {
-                                        let (mut recv_read, send_write) =
+                                        let (_, mut recv_read, send_write) =
                                             HttpTransport::accept_tls(&listener, config).await?;
                                         tokio::spawn(async move {
                                             let _ = copy(&mut recv_read, &mut sink()).await;
@@ -1613,10 +1590,10 @@ pub fn resolve_target(
                                     let _guard = runtime().enter();
                                     listeners::ws(url.as_str())?
                                 };
-                                let halves = runtime()
+                                let (_, read, write) = runtime()
                                     .block_on(WebSocketTransport::accept(&listener))
                                     .map_err(|e| to_py_err(IoError::Io(e)))?;
-                                output::Link::Accepted(Some(halves))
+                                output::Link::Accepted(Some((read, write)))
                             } else {
                                 output::Link::Connect(url)
                             };
@@ -1636,10 +1613,10 @@ pub fn resolve_target(
                                     let _guard = runtime().enter();
                                     listeners::wss(url.as_str())?
                                 };
-                                let halves = runtime()
+                                let (_, read, write) = runtime()
                                     .block_on(WebSocketTransport::accept_tls(&listener, config))
                                     .map_err(|e| to_py_err(IoError::Io(e)))?;
-                                output::Link::Accepted(Some(halves))
+                                output::Link::Accepted(Some((read, write)))
                             } else {
                                 let ca = tls_ca.expect("validated above");
                                 let config = tls::wss_client(Path::new(ca))
@@ -1658,10 +1635,10 @@ pub fn resolve_target(
                                     let _guard = runtime().enter();
                                     listeners::http(url.as_str())?
                                 };
-                                let halves = runtime()
+                                let (_, read, write) = runtime()
                                     .block_on(HttpTransport::accept(&listener))
                                     .map_err(|e| to_py_err(IoError::Io(e)))?;
-                                output::Link::Accepted(Some(halves))
+                                output::Link::Accepted(Some((read, write)))
                             } else {
                                 output::Link::Connect(url)
                             };
@@ -1681,10 +1658,10 @@ pub fn resolve_target(
                                     let _guard = runtime().enter();
                                     listeners::https(url.as_str())?
                                 };
-                                let halves = runtime()
+                                let (_, read, write) = runtime()
                                     .block_on(HttpTransport::accept_tls(&listener, config))
                                     .map_err(|e| to_py_err(IoError::Io(e)))?;
-                                output::Link::Accepted(Some(halves))
+                                output::Link::Accepted(Some((read, write)))
                             } else {
                                 let ca = tls_ca.expect("validated above");
                                 let config = tls::https_client(Path::new(ca))
@@ -1734,10 +1711,10 @@ pub fn resolve_target(
                                     Path::new(cert),
                                     Path::new(key),
                                 ))?;
-                                let halves = runtime()
+                                let (_, read, write) = runtime()
                                     .block_on(WebTransport::accept(&listener))
                                     .map_err(|e| to_py_err(IoError::Io(e)))?;
-                                output::Link::Accepted(Some(halves))
+                                output::Link::Accepted(Some((read, write)))
                             } else {
                                 let ca = tls_ca.expect("validated above");
                                 // Validates the roots at open. The dial rebuilds
@@ -1757,7 +1734,10 @@ pub fn resolve_target(
                             }
                         }
                         Endpoint::Stdio => output::ArrowIO::Stdio {
+                            format: Format::Ipc,
                             compression,
+                            csv: CsvEncodeOptions::default(),
+                            json: JsonEncodeOptions::default(),
                             writer: None,
                         },
                         Endpoint::Path(_) => unreachable!("path endpoints resolve above"),
