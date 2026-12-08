@@ -16,7 +16,7 @@
 use crate::models::decoders::csv::{CsvDecodeOptions, decode_csv};
 use crate::models::readers::object_storage::StorageReader;
 use minarrow::{Field, SuperTable, Table};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -29,6 +29,9 @@ pub struct CsvReader<R: BufRead> {
     options: CsvDecodeOptions,
     schema: Option<Vec<Field>>,
     batch_size: usize,
+    /// Set by `from_pipe`. Returns true when the underlying buffered
+    /// reader has no unread input, which ends the current batch.
+    buffer_drained: Option<fn(&R) -> bool>,
     finished: bool,
 }
 
@@ -46,6 +49,21 @@ impl CsvReader<StorageReader> {
     }
 }
 
+impl<R: Read> CsvReader<BufReader<R>> {
+    /// Creates a reader over a pipe. Each batch ends at `batch_size` rows, or
+    /// earlier once the pipe has no further input after a complete row.
+    pub(crate) fn from_pipe(
+        reader: BufReader<R>,
+        options: CsvDecodeOptions,
+        batch_size: usize,
+    ) -> Self {
+        Self {
+            buffer_drained: Some(|reader| reader.buffer().is_empty()),
+            ..Self::from_reader(reader, options, batch_size)
+        }
+    }
+}
+
 impl<R: BufRead> CsvReader<R> {
     /// Create from any BufRead (file, slice, etc.)
     pub fn from_reader(reader: R, options: CsvDecodeOptions, batch_size: usize) -> Self {
@@ -54,6 +72,7 @@ impl<R: BufRead> CsvReader<R> {
             options,
             schema: None,
             batch_size,
+            buffer_drained: None,
             finished: false,
         }
     }
@@ -150,6 +169,7 @@ impl<R: BufRead> CsvReader<R> {
                 buf.clear();
                 let n = self.reader.read_until(b'\n', &mut buf)?;
                 if n == 0 {
+                    self.finished = true;
                     break;
                 }
                 if buf.ends_with(b"\r\n") {
@@ -162,6 +182,10 @@ impl<R: BufRead> CsvReader<R> {
                 }
                 saw_any = true;
                 rows.push(buf.clone());
+                // A header row alone does not end the batch.
+                if rows.len() > header_row && self.buffer_drained.is_some_and(|d| d(&self.reader)) {
+                    break;
+                }
             }
         }
 
@@ -188,12 +212,6 @@ impl<R: BufRead> CsvReader<R> {
                     .map(|c| c.field.as_ref().clone())
                     .collect(),
             );
-        }
-
-        // If fewer than batch_size data rows, mark as finished
-        let effective_n_rows = table.n_rows;
-        if effective_n_rows < self.batch_size {
-            self.finished = true;
         }
 
         Ok(Some(table))
