@@ -18,7 +18,7 @@ Notable changes are recorded from 0.5.0 onward.
 - Added server-side TCP TLS under the `tls` feature. `TcpTransport::accept_tls`, `TcpTableReader::accept_tls` and `TcpTableWriter::accept_tls` accept a caller-supplied `rustls::ServerConfig`.
 - Added TLS for the sync WebSocket types under the `tls` feature: `connect_tls` and `accept_tls` on `SyncWebSocketTransport`, `SyncWebSocketTableReader` and `SyncWebSocketTableWriter`. The TLS connection runs through `rustls` without an async runtime, and its halves are the new `SyncTlsReadHalf` and `SyncTlsWriteHalf`.
 - Re-exported `rustls` and `rustls_pki_types` under the `tls` feature, for building client and server configurations with the versions Lightstream uses.
-- Arrow IPC readers share categorical dictionaries across record batches within a stream or file.
+- Arrow IPC readers now share categorical dictionaries across record batches within a stream or file.
 
 ### Breaking Changes
 
