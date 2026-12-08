@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use lightstream::compression::Compression;
-use lightstream::enums::IPCMessageProtocol;
+use lightstream::enums::{Format, IPCMessageProtocol};
 use lightstream::error::IoError;
 use lightstream::models::encoders::csv::CsvEncodeOptions;
 use lightstream::models::encoders::json::JsonEncodeOptions;
@@ -97,15 +97,6 @@ pub enum FileIO {
         path: PathBuf,
         options: CsvEncodeOptions,
         batches: Vec<Arc<Table>>,
-    },
-    /// CSV text streamed over the stdio wire, one batch per write with
-    /// the header on the first.
-    CsvStdio {
-        options: CsvEncodeOptions,
-    },
-    /// NDJSON text streamed over the stdio wire, one line per row.
-    JsonStdio {
-        options: JsonEncodeOptions,
     },
     Json {
         path: PathBuf,
@@ -207,7 +198,10 @@ pub enum ArrowIO {
         writer: Option<WebTransportTableWriter>,
     },
     Stdio {
+        format: Format,
         compression: Option<Compression>,
+        csv: CsvEncodeOptions,
+        json: JsonEncodeOptions,
         writer: Option<StdoutTableWriter>,
     },
 }
@@ -490,11 +484,18 @@ impl ArrowIO {
                             .await
                     }
                     ArrowIO::Stdio {
+                        format,
                         compression,
+                        csv,
+                        json,
                         writer,
                     } => {
                         if writer.is_none() {
-                            *writer = Some(StdoutTableWriter::new(fields, *compression)?);
+                            *writer = Some(match format {
+                                Format::Csv => StdoutTableWriter::csv(fields, csv.clone()),
+                                Format::Json => StdoutTableWriter::ndjson(fields, json.clone()),
+                                _ => StdoutTableWriter::new(fields, *compression)?,
+                            });
                         }
                         writer
                             .as_mut()
@@ -686,19 +687,6 @@ impl FileIO {
                     .expect("writer initialised above")
                     .write_table(table.clone())?)
             }
-            FileIO::CsvStdio { options } => {
-                let mut writer = CsvWriter::with_options(io::stdout(), options.clone());
-                writer.write_table(table)?;
-                writer.flush()?;
-                options.write_header = false;
-                Ok(())
-            }
-            FileIO::JsonStdio { options } => {
-                let mut writer = JsonWriter::new(io::stdout(), options.clone());
-                writer.write_table(table)?;
-                writer.flush()?;
-                Ok(())
-            }
             FileIO::Parquet { batches, .. }
             | FileIO::Csv { batches, .. }
             | FileIO::Json { batches, .. } => {
@@ -735,7 +723,6 @@ impl FileIO {
                 // Flushing completes the object when `path` is an object URL.
                 Ok(file.flush()?)
             }
-            FileIO::CsvStdio { .. } | FileIO::JsonStdio { .. } => Ok(()),
             FileIO::Csv {
                 path,
                 options,

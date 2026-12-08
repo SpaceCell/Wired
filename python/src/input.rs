@@ -12,7 +12,6 @@
 //! transport, and each leaf variant wraps one lightstream end reader.
 
 use std::future::poll_fn;
-use std::io::{BufReader, Stdin};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -99,11 +98,6 @@ pub enum FileIO {
     },
     Csv {
         reader: CsvReader<StorageReader>,
-    },
-    /// CSV text streamed over the stdio wire, one batch per
-    /// `batch_size` rows.
-    CsvStdio {
-        reader: CsvReader<BufReader<Stdin>>,
     },
     CsvChunked {
         reader: ChunkedCsvReader,
@@ -255,7 +249,6 @@ impl FileIO {
             }
             FileIO::ParquetChunked { reader } => reader.next().transpose(),
             FileIO::Csv { reader } => Ok(reader.next_batch()?),
-            FileIO::CsvStdio { reader } => Ok(reader.next_batch()?),
             FileIO::CsvChunked { reader } => Ok(reader.next().transpose()?),
             FileIO::Json { reader } => Ok(reader.next_batch()?),
         }

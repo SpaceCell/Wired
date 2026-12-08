@@ -185,7 +185,7 @@ The protocol is transport-independent, so the same table and message definitions
 
 The standard I/O transport can stream Arrow IPC or line-oriented text.
 
-Set `format="csv"` to write CSV records or `format="json"` to write NDJSON. Text emitted by another process is decoded back into table batches on read.
+Set `format="csv"` to read or write CSV on stdio. Set `format="json"` to write NDJSON to stdout.
 
 This allows Unix tools, command-line programs and agents to participate directly in a table pipeline.
 
