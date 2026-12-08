@@ -161,18 +161,3 @@ impl Format {
         }
     }
 }
-
-#[cfg(feature = "datetime")]
-pub(crate) fn temporal_unit(dtype: &minarrow::ArrowType) -> Option<minarrow::TimeUnit> {
-    use minarrow::{ArrowType, TimeUnit};
-    match dtype {
-        ArrowType::Date32 => Some(TimeUnit::Days),
-        ArrowType::Date64 => Some(TimeUnit::Milliseconds),
-        ArrowType::Time32(unit)
-        | ArrowType::Time64(unit)
-        | ArrowType::Timestamp(unit, _)
-        | ArrowType::Duration32(unit)
-        | ArrowType::Duration64(unit) => Some(*unit),
-        _ => None,
-    }
-}

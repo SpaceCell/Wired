@@ -74,8 +74,18 @@ pub enum ValueSource {
 #[cfg(feature = "datetime")]
 fn clock_nanos_per_tick(field: &Field) -> i64 {
     use minarrow::enums::time_units::TimeUnit;
-    let Some(unit) = crate::enums::temporal_unit(&field.dtype) else {
-        return 1;
+    use minarrow::{ArrowType, Dt};
+    let unit = match &field.dtype {
+        ArrowType::DateTime(
+            Dt::Timestamp(unit, _)
+            | Dt::Time32(unit)
+            | Dt::Time64(unit)
+            | Dt::Duration32(unit)
+            | Dt::Duration64(unit),
+        ) => *unit,
+        ArrowType::DateTime(Dt::Date64) => TimeUnit::Milliseconds,
+        ArrowType::DateTime(Dt::Date32) => TimeUnit::Days,
+        _ => return 1,
     };
     match unit {
         TimeUnit::Nanoseconds => 1,
