@@ -13,8 +13,11 @@
 #![cfg(all(feature = "stdio", feature = "csv", feature = "json"))]
 
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use lightstream::enums::Format;
@@ -115,6 +118,26 @@ async fn child(role: &str) -> io::Result<()> {
             let failure = failure.expect("malformed input ends with an error");
             eprintln!("{failure}");
         }
+        "live-csv" | "live-ndjson" => {
+            let mut reader = if role == "live-csv" {
+                StdinTableReader::csv(CsvDecodeOptions::default(), 1000)
+            } else {
+                let options = JsonDecodeOptions {
+                    schema: Some(schema(&written_tables()[0])),
+                    ..JsonDecodeOptions::default()
+                };
+                StdinTableReader::ndjson(options, 1000)
+            };
+            // Report the first batch while the writer still holds stdin open.
+            let first = reader.next().await.expect("a batch before stdin closes")?;
+            println!("first-batch-rows={}", first.n_rows);
+            io::stdout().flush()?;
+            let mut total = first.n_rows;
+            while let Some(t) = reader.next().await {
+                total += t?.n_rows;
+            }
+            println!("total-rows={total}");
+        }
         "write-csv" | "write-ndjson" => {
             let tables = written_tables();
             let fields = schema(&tables[0]);
@@ -152,6 +175,41 @@ fn run(role: &str, input: &str) -> Output {
     child.wait_with_output().unwrap()
 }
 
+/// Writes `first` to a child reader and keeps its stdin open until the child
+/// reports the first batch. Then writes `second` and closes stdin.
+fn live(role: &str, first: &str, second: &str) {
+    let mut child = Command::new(env::current_exe().unwrap())
+        .env(ROLE, role)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the child process starts");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    stdin.write_all(first.as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    let line = rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| {
+        let _ = child.kill();
+        panic!("{role}: no batch arrived while stdin was open");
+    });
+    assert_eq!(line, "first-batch-rows=2", "{role}");
+    stdin.write_all(second.as_bytes()).unwrap();
+    drop(stdin);
+    let total = rx.recv_timeout(Duration::from_secs(20)).expect("the total row count");
+    assert_eq!(total, "total-rows=3", "{role}");
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{role} failed");
+}
+
 fn succeeds(role: &str, input: &str) -> String {
     let out = run(role, input);
     assert!(out.status.success(), "{role} failed: {}", String::from_utf8_lossy(&out.stderr));
@@ -171,6 +229,12 @@ fn main() {
     succeeds("read-csv", CSV_TEXT);
     succeeds("read-csv-batched", CSV_TEXT);
     succeeds("read-ndjson", NDJSON_TEXT);
+    live("live-csv", "id,name\n1,a\n2,b\n", "3,c\n");
+    live(
+        "live-ndjson",
+        "{\"id\":1,\"name\":\"a\"}\n{\"id\":2,\"name\":\"b\"}\n",
+        "{\"id\":3,\"name\":\"c\"}\n",
+    );
     assert_eq!(succeeds("write-csv", ""), CSV_TEXT);
     assert_eq!(succeeds("write-format", ""), CSV_TEXT);
     let ndjson = succeeds("write-ndjson", "");

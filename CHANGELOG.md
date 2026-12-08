@@ -20,6 +20,8 @@ Notable changes are recorded from 0.5.0 onward.
 - Re-exported `rustls` and `rustls_pki_types` under the `tls` feature, for building client and server configurations with the versions Lightstream uses.
 - Added `enums::Format` for Arrow IPC, Parquet, CSV and JSON. Use `Format::parse_name` for a format name and `Format::infer` for a file path.
 - `StdinTableReader` reads CSV and NDJSON from stdin in addition to Arrow IPC, via `csv`, `ndjson` and `for_format`. Text decoding runs on a dedicated thread.
+- `StdinTableReader::csv` and `::ndjson` end a batch when stdin has no further buffered input after a complete line, so rows from a live pipe are emitted as they arrive. `CsvReader::batch_on_arrival` and `JsonReader::batch_on_arrival` enable the same behaviour for other `BufReader` sources.
+- `CsvReader::next_batch` marks the input finished at end of file only, and no longer when a batch holds fewer than `batch_size` rows.
 - `StdoutTableWriter` writes CSV and NDJSON to stdout in addition to Arrow IPC, via `csv`, `ndjson` and `for_format`. When enabled, the CSV header is written once.
 - The Python binding reads CSV and writes CSV and NDJSON over `stdio:` through these types.
 
