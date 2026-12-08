@@ -15,7 +15,6 @@
 //! (`decoders::ipc`). Callers feed it raw IPC frames or payloads and
 //! receive decoded Tables back.
 
-use std::collections::HashMap;
 use std::io;
 
 use minarrow::structs::shared_buffer::SharedBuffer;
@@ -23,6 +22,7 @@ use minarrow::{Field, Table, Vec64};
 
 use crate::compression::Compression;
 use crate::enums::IPCMessageProtocol;
+use crate::models::decoders::ipc::parser::IpcDictionaries;
 use crate::models::decoders::ipc::{decode_ipc_frame, decode_ipc_payload};
 use crate::models::decoders::limits::DecodeLimits;
 use crate::models::encoders::ipc::record_batch::encode_record_batch;
@@ -49,8 +49,8 @@ pub struct ArrowIpcCodec<B: StreamBuffer> {
     pub(crate) encoder: TableEncoder<B>,
     /// Decoded schema fields learned from the first payload.
     fields: Vec<Field>,
-    /// Accumulated dictionaries across payloads.
-    dicts: HashMap<i64, Vec<String>>,
+    /// Dictionary state for the current IPC schema.
+    dicts: IpcDictionaries,
     /// Cached SharedBuffer from the previous decode.
     shared_cache: Option<SharedBuffer>,
     /// Resource caps applied during decode of untrusted input. Threaded into
@@ -72,7 +72,7 @@ impl<B: StreamBuffer + Unpin> ArrowIpcCodec<B> {
         Self {
             encoder: TableEncoder::new(schema, protocol, compression),
             fields: Vec::new(),
-            dicts: HashMap::new(),
+            dicts: IpcDictionaries::default(),
             shared_cache: None,
             limits: limits.unwrap_or_default(),
         }
@@ -221,8 +221,8 @@ impl<B: StreamBuffer + Unpin> ArrowIpcCodec<B> {
         &self.fields
     }
 
-    /// Access the accumulated dictionaries.
-    pub fn dicts(&self) -> &HashMap<i64, Vec<String>> {
+    /// Returns the shared dictionaries and column-to-dictionary ID mappings.
+    pub fn dicts(&self) -> &IpcDictionaries {
         &self.dicts
     }
 

@@ -30,7 +30,9 @@ pub mod table_decoder;
 use std::io;
 use std::marker::PhantomData;
 
-use self::parser::{decode_record_batch, handle_dictionary_batch, handle_schema_header};
+use self::parser::{
+    IpcDictionaries, decode_record_batch, handle_dictionary_batch, handle_schema_header,
+};
 use crate::arrow::message::org::apache::arrow::flatbuf as fb;
 use crate::constants::{
     ARROW_MAGIC_NUMBER, ARROW_MAGIC_NUMBER_PADDED, CONTINUATION_SENTINEL, FILE_CLOSING_MAGIC_LEN,
@@ -44,7 +46,6 @@ use crate::traits::stream_buffer::StreamBuffer;
 use crate::utils::{align_8, align_to};
 use minarrow::Field;
 use minarrow::structs::shared_buffer::SharedBuffer;
-use std::collections::HashMap;
 
 /// Zero-copy decoder for Arrow IPC frame boundaries.
 ///
@@ -462,7 +463,7 @@ pub(crate) fn decode_ipc_frame(
     body: SharedBuffer,
     body_len: usize,
     fields: &mut Vec<Field>,
-    dicts: &mut HashMap<i64, Vec<String>>,
+    dicts: &mut IpcDictionaries,
     shared_cache: &mut Option<SharedBuffer>,
     limits: DecodeLimits,
 ) -> io::Result<IPCFrameResult> {
@@ -475,7 +476,7 @@ pub(crate) fn decode_ipc_frame(
 
     match af_msg.header_type() {
         fb::MessageHeader::Schema => {
-            *fields = handle_schema_header(&af_msg, limits)?;
+            *fields = handle_schema_header(&af_msg, dicts, limits)?;
             Ok(IPCFrameResult::Schema)
         }
         fb::MessageHeader::DictionaryBatch => {
@@ -519,7 +520,7 @@ pub(crate) fn decode_ipc_frame(
 pub(crate) fn decode_ipc_payload<B: StreamBuffer>(
     payload: SharedBuffer,
     fields: &mut Vec<Field>,
-    dicts: &mut HashMap<i64, Vec<String>>,
+    dicts: &mut IpcDictionaries,
     cached: Option<SharedBuffer>,
     limits: DecodeLimits,
 ) -> io::Result<(minarrow::Table, SharedBuffer)> {
@@ -547,7 +548,7 @@ pub(crate) fn decode_ipc_payload<B: StreamBuffer>(
 
                 match af_msg.header_type() {
                     fb::MessageHeader::Schema => {
-                        *fields = handle_schema_header(&af_msg, limits)?;
+                        *fields = handle_schema_header(&af_msg, dicts, limits)?;
                     }
                     fb::MessageHeader::DictionaryBatch => {
                         let db = af_msg.header_as_dictionary_batch().ok_or_else(|| {

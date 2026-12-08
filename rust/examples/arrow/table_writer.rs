@@ -9,7 +9,7 @@ use std::sync::Arc;
 use lightstream::models::writers::ipc::table::write_table_to_file;
 use minarrow::ffi::arrow_dtype::{ArrowType, CategoricalIndexType};
 use minarrow::{
-    Array, Buffer, CategoricalArray, Field, FieldArray, Table, TextArray, Vec64, arr_bool, arr_i32,
+    Array, Buffer, CategoricalArray, Dictionary, Field, FieldArray, Table, TextArray, Vec64, arr_bool, arr_i32,
     arr_str32,
 };
 use tokio::runtime::Runtime;
@@ -68,7 +68,7 @@ fn main() {
                 ),
                 Array::TextArray(TextArray::Categorical32(Arc::new(CategoricalArray {
                     data: Buffer::from(indices),
-                    unique_values: categories.clone(),
+                    dictionary: Dictionary::from_values(categories.clone()),
                     null_mask: None,
                 }))),
             )
@@ -86,7 +86,7 @@ fn main() {
                 ),
                 Array::TextArray(TextArray::Categorical8(Arc::new(CategoricalArray {
                     data: Buffer::from(indices),
-                    unique_values: categories.clone(),
+                    dictionary: Dictionary::from_values(categories.clone()),
                     null_mask: None,
                 }))),
             )

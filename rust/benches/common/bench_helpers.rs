@@ -22,7 +22,7 @@ use std::env;
 use std::sync::Arc;
 
 use minarrow::{
-    Array, ArrowType, Buffer, ByteSize, CategoricalArray, Field, FieldArray, FloatArray,
+    Array, ArrowType, Buffer, ByteSize, CategoricalArray, Dictionary, Field, FieldArray, FloatArray,
     IntegerArray, NumericArray, Table, TextArray, Vec64, arr_f64, arr_i32, arr_str32,
     ffi::arrow_dtype::CategoricalIndexType,
 };
@@ -290,7 +290,7 @@ fn mixed_dict_col_u32(n_rows: usize) -> FieldArray {
         },
         Array::TextArray(TextArray::Categorical32(Arc::new(CategoricalArray {
             data: Buffer::from(indices),
-            unique_values: Vec64::from(vec![
+            dictionary: Dictionary::from_values(vec![
                 "red".to_string(),
                 "green".to_string(),
                 "blue".to_string(),
@@ -312,7 +312,7 @@ fn mixed_dict_col_u8(n_rows: usize) -> FieldArray {
         },
         Array::TextArray(TextArray::Categorical8(Arc::new(CategoricalArray {
             data: Buffer::from(indices),
-            unique_values: Vec64::from(vec![
+            dictionary: Dictionary::from_values(vec![
                 "red".to_string(),
                 "green".to_string(),
                 "blue".to_string(),
@@ -433,7 +433,7 @@ fn string_heavy_table(n_rows: usize) -> Table {
             },
             Array::TextArray(TextArray::Categorical32(Arc::new(CategoricalArray {
                 data: Buffer::from(indices),
-                unique_values: unique,
+                dictionary: Dictionary::from_values(unique),
                 null_mask: None,
             }))),
         )
@@ -453,7 +453,7 @@ fn string_heavy_table(n_rows: usize) -> Table {
             },
             Array::TextArray(TextArray::Categorical8(Arc::new(CategoricalArray {
                 data: Buffer::from(indices),
-                unique_values: unique,
+                dictionary: Dictionary::from_values(unique),
                 null_mask: None,
             }))),
         )

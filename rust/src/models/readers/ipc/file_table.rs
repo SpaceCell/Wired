@@ -35,7 +35,7 @@ use crate::constants::ARROW_MAGIC_NUMBER;
 #[cfg(feature = "arena")]
 use crate::models::streams::stream_arena::StreamArena;
 use crate::models::decoders::ipc::parser::{
-    convert_fb_field_to_arrow, decode_record_batch, handle_dictionary_batch,
+    IpcDictionaries, convert_fb_field_to_arrow, decode_record_batch, handle_dictionary_batch,
 };
 use crate::models::decoders::limits::DecodeLimits;
 use crate::models::readers::ipc::window::window_table;
@@ -73,8 +73,8 @@ pub struct FileTableReader {
     dict_blocks: Vec<IPCFileBlock>,
     /// Footer-declared record batch block table
     record_blocks: Vec<IPCFileBlock>,
-    /// Loaded dictionaries keyed by dictionary id
-    dictionaries: std::collections::HashMap<i64, Vec<String>>,
+    /// Shared dictionaries and column-to-dictionary ID mappings.
+    dictionaries: IpcDictionaries,
     /// Single long-lived backing for every block read. Each `read_batch`
     /// reserves a region in the arena and hands the resulting
     /// `SharedBuffer` window to the decoder. While outstanding windows
@@ -145,10 +145,16 @@ impl FileTableReader {
             io::Error::new(io::ErrorKind::InvalidData, "footer schema missing fields")
         })?;
         let mut fields = Vec::with_capacity(fb_fields.len());
+        let mut column_ids = Vec::with_capacity(fb_fields.len());
         for i in 0..fb_fields.len() {
-            let f = convert_fb_field_to_arrow(&fb_fields.get(i))?;
+            let fb_field = fb_fields.get(i);
+            let f = convert_fb_field_to_arrow(&fb_field)?;
             fields.push(Arc::new(f));
+            column_ids.push(fb_field.dictionary().map(|encoding| encoding.id()));
         }
+        let mut dictionaries = IpcDictionaries::default();
+        let schema_fields: Vec<Field> = fields.iter().map(|f| f.as_ref().clone()).collect();
+        dictionaries.declare_columns(&schema_fields, column_ids)?;
 
         let dict_blocks = footer_msg
             .dictionaries()
@@ -208,7 +214,7 @@ impl FileTableReader {
             schema: fields,
             dict_blocks,
             record_blocks,
-            dictionaries: std::collections::HashMap::new(),
+            dictionaries,
             #[cfg(feature = "arena")]
             block_arena: Arc::new(std::sync::Mutex::new(StreamArena::with_capacity(
                 arena_capacity,
@@ -439,9 +445,9 @@ impl FileTableReader {
         Ok(&buf[8..end])
     }
 
-    /// Load and materialise all dictionary batches declared in the footer
+    /// Decodes the dictionary batches listed in the footer.
     fn load_all_dictionaries(&mut self) -> io::Result<()> {
-        let mut new_dicts = std::collections::HashMap::<i64, Vec<String>>::new();
+        let mut dictionaries = std::mem::take(&mut self.dictionaries);
         for blk in &self.dict_blocks {
             let shared = self.read_block(blk)?;
             let meta = Self::parse_frame_header(shared.as_slice())?;
@@ -452,9 +458,9 @@ impl FileTableReader {
                 io::Error::new(io::ErrorKind::InvalidData, "expected DictionaryBatch")
             })?;
             let body = &shared.as_slice()[blk.meta_bytes..blk.meta_bytes + blk.body_bytes];
-            handle_dictionary_batch(&dict_batch, body, &mut new_dicts, DecodeLimits::default())?;
+            handle_dictionary_batch(&dict_batch, body, &mut dictionaries, DecodeLimits::default())?;
         }
-        self.dictionaries = new_dicts;
+        self.dictionaries = dictionaries;
         Ok(())
     }
 

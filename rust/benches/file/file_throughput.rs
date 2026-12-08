@@ -22,7 +22,7 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use lightstream::models::readers::ipc::file_table::FileTableReader;
 use lightstream::models::writers::ipc::table::write_tables_to_file;
 use minarrow::{
-    Array, ArrowType, Bitmask, Buffer, CategoricalArray, Field, FieldArray, Table, TextArray,
+    Array, ArrowType, Bitmask, Buffer, CategoricalArray, Dictionary, Field, FieldArray, Table, TextArray,
     Vec64, arr_f64, arr_i32, arr_str32, ffi::arrow_dtype::CategoricalIndexType,
 };
 use tempfile::NamedTempFile;
@@ -52,7 +52,7 @@ fn make_bench_table(n_rows: usize) -> Table {
             },
             Array::TextArray(TextArray::Categorical32(Arc::new(CategoricalArray {
                 data: Buffer::from(indices),
-                unique_values: Vec64::from(vec![
+                dictionary: Dictionary::from_values(vec![
                     "red".to_string(),
                     "green".to_string(),
                     "blue".to_string(),
@@ -73,7 +73,7 @@ fn make_bench_table(n_rows: usize) -> Table {
             },
             Array::TextArray(TextArray::Categorical8(Arc::new(CategoricalArray {
                 data: Buffer::from(indices),
-                unique_values: Vec64::from(vec![
+                dictionary: Dictionary::from_values(vec![
                     "red".to_string(),
                     "green".to_string(),
                     "blue".to_string(),
@@ -272,11 +272,11 @@ fn bench_file_throughput(c: &mut Criterion) {
         use lightstream::arrow::file::org::apache::arrow::flatbuf as fbf;
         use lightstream::arrow::message::org::apache::arrow::flatbuf as fbm;
         use lightstream::models::decoders::ipc::parser::{
-            convert_fb_field_to_arrow, decode_record_batch, handle_dictionary_batch,
+            IpcDictionaries, convert_fb_field_to_arrow, decode_record_batch,
+            handle_dictionary_batch,
         };
         use lightstream::models::decoders::limits::DecodeLimits;
         use minarrow::structs::shared_buffer::SharedBuffer;
-        use std::collections::HashMap;
 
         // Read the file into a 64-byte aligned buffer once, outside the
         // timed region
@@ -298,7 +298,11 @@ fn bench_file_throughput(c: &mut Criterion) {
                 .map(|i| convert_fb_field_to_arrow(&fb_fields.get(i)).unwrap())
                 .collect();
 
-            let mut dicts = HashMap::new();
+            let column_ids = (0..fb_fields.len())
+                .map(|i| fb_fields.get(i).dictionary().map(|encoding| encoding.id()))
+                .collect();
+            let mut dicts = IpcDictionaries::default();
+            dicts.declare_columns(&fields, column_ids).unwrap();
             for blk in footer.dictionaries().iter().flatten() {
                 let off = blk.offset() as usize;
                 let meta_len =

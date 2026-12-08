@@ -40,7 +40,7 @@ use crate::debug_println;
 use minarrow::structs::shared_buffer::SharedBuffer;
 
 use crate::models::decoders::ipc::parser::{
-    convert_fb_field_to_arrow, decode_record_batch, handle_dictionary_batch,
+    IpcDictionaries, convert_fb_field_to_arrow, decode_record_batch, handle_dictionary_batch,
 };
 use crate::models::decoders::limits::DecodeLimits;
 use crate::models::mmap::MemMap;
@@ -128,8 +128,8 @@ pub struct MmapTableReader {
     dict_blocks: Vec<IPCFileBlock>,
     /// Footer-declared record batch block table
     record_blocks: Vec<IPCFileBlock>,
-    /// Loaded dictionaries keyed by dictionary id
-    dictionaries: std::collections::HashMap<i64, Vec<String>>,
+    /// Shared dictionaries and column-to-dictionary ID mappings.
+    dictionaries: IpcDictionaries,
     /// Offset from original file start to the chosen 64-byte aligned data start
     #[allow(dead_code)]
     aligned_offset: usize,
@@ -240,10 +240,16 @@ impl MmapTableReader {
             io::Error::new(io::ErrorKind::InvalidData, "footer schema missing fields")
         })?;
         let mut fields = Vec::with_capacity(fb_fields.len());
+        let mut column_ids = Vec::with_capacity(fb_fields.len());
         for i in 0..fb_fields.len() {
-            let f = convert_fb_field_to_arrow(&fb_fields.get(i))?;
+            let fb_field = fb_fields.get(i);
+            let f = convert_fb_field_to_arrow(&fb_field)?;
             fields.push(Arc::new(f));
+            column_ids.push(fb_field.dictionary().map(|encoding| encoding.id()));
         }
+        let mut dictionaries = IpcDictionaries::default();
+        let schema_fields: Vec<Field> = fields.iter().map(|f| f.as_ref().clone()).collect();
+        dictionaries.declare_columns(&schema_fields, column_ids)?;
         let dict_blocks = footer_msg
             .dictionaries()
             .unwrap_or_else(|| unsafe { Vector::new(&[], 0) })
@@ -290,7 +296,7 @@ impl MmapTableReader {
             schema: fields,
             dict_blocks,
             record_blocks,
-            dictionaries: std::collections::HashMap::new(),
+            dictionaries,
             aligned_offset: aligned_data_offset,
         };
 
@@ -444,9 +450,9 @@ impl MmapTableReader {
         Ok(self.load_batched_cols(columns, None)?.consolidate())
     }
 
-    /// Load and materialise all dictionary batches declared in the footer.
+    /// Decodes the dictionary batches listed in the footer.
     fn load_all_dictionaries(&mut self) -> io::Result<()> {
-        let mut new_dicts = std::collections::HashMap::<i64, Vec<String>>::new();
+        let mut dictionaries = std::mem::take(&mut self.dictionaries);
         let data = self.region.as_ref();
 
         for blk in &self.dict_blocks {
@@ -462,9 +468,9 @@ impl MmapTableReader {
             let body =
                 &data[blk.offset + blk.meta_bytes..blk.offset + blk.meta_bytes + blk.body_bytes];
 
-            handle_dictionary_batch(&dict_batch, body, &mut new_dicts, DecodeLimits::default())?;
+            handle_dictionary_batch(&dict_batch, body, &mut dictionaries, DecodeLimits::default())?;
         }
-        self.dictionaries = new_dicts;
+        self.dictionaries = dictionaries;
         Ok(())
     }
 

@@ -51,6 +51,7 @@ use crate::compression::ipc::decompress_ipc_body;
 use crate::debug_println;
 use crate::models::decoders::limits::DecodeLimits;
 use crate::{AFMessage, AFMessageHeader};
+use minarrow::structs::dictionary::CategoryManagerT;
 use std::collections::{HashMap, HashSet};
 
 /// Used for parsing a RecordBatch into a Minarrow `Table`.
@@ -781,30 +782,212 @@ impl RecordBatchParser {
 
 // ------------------------- Format Handlers ------------------------------------------------//
 
-/// Parses and inserts a dictionary batch from Arrow IPC into the provided dictionary map.
+/// Shared dictionaries for an Arrow IPC stream or file, keyed by schema dictionary ID.
 ///
-/// Handles dictionary batches for categorical columns as per the Arrow IPC specification.
-/// Validates offsets and buffer lengths. Returns error if out of bounds or malformed.
+/// A base batch supplies a new dictionary for subsequent arrays. Previously
+/// decoded arrays retain their dictionary. A delta batch extends the current
+/// dictionary in place. Arrays that reference it can access the added values.
+#[derive(Debug, Clone, Default)]
+pub struct IpcDictionaries {
+    by_id: HashMap<i64, CategoryManagerT>,
+    column_ids: Vec<Option<i64>>,
+    /// Arrow index to Minarrow code mappings for dictionaries that require translation.
+    remaps: HashMap<i64, Vec<usize>>,
+    /// Number of Arrow dictionary entries per ID, including duplicates.
+    lengths: HashMap<i64, usize>,
+}
+
+impl IpcDictionaries {
+    /// Resets dictionary state for a new schema.
+    ///
+    /// Supply one entry in `column_ids` per field, in schema order. Use
+    /// `None` for fields without dictionary encoding. Each declared ID
+    /// receives an empty dictionary of the specified index type.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidData` for unsupported index types, dictionary IDs on
+    /// non-dictionary fields, or conflicting index widths for the same ID.
+    pub fn declare_columns(
+        &mut self,
+        fields: &[Field],
+        column_ids: Vec<Option<i64>>,
+    ) -> io::Result<()> {
+        self.by_id.clear();
+        self.remaps.clear();
+        self.lengths.clear();
+        for (field, dict_id) in fields.iter().zip(&column_ids) {
+            let Some(dict_id) = *dict_id else { continue };
+            let ArrowType::Dictionary(idx_ty) = &field.dtype else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "column '{}' declares dictionary id {} but is not dictionary encoded",
+                        field.name, dict_id
+                    ),
+                ));
+            };
+            let dictionary = new_dictionary(idx_ty)?;
+            match self.by_id.get(&dict_id) {
+                Some(existing)
+                    if std::mem::discriminant(existing) != std::mem::discriminant(&dictionary) =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "dictionary id {} is declared by columns of different code widths",
+                            dict_id
+                        ),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    self.by_id.insert(dict_id, dictionary);
+                }
+            }
+        }
+        self.column_ids = column_ids;
+        Ok(())
+    }
+
+    /// Returns the dictionary for the given ID, if declared.
+    pub fn get(&self, dict_id: i64) -> Option<&CategoryManagerT> {
+        self.by_id.get(&dict_id)
+    }
+
+    /// Returns the schema dictionary ID for column `col_idx`, if present.
+    pub fn column_id(&self, col_idx: usize) -> Option<i64> {
+        self.column_ids.get(col_idx).copied().flatten()
+    }
+
+    fn add_batch(&mut self, dict_id: i64, values: &[String], is_delta: bool) -> io::Result<()> {
+        let stored = self.by_id.get_mut(&dict_id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "dictionary batch for id {} does not match a dictionary declared in the schema",
+                    dict_id
+                ),
+            )
+        })?;
+        if is_delta && !self.lengths.contains_key(&dict_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "delta dictionary for id {} received before base dictionary",
+                    dict_id
+                ),
+            ));
+        }
+        if !is_delta {
+            *stored = empty_dictionary_like(stored);
+            self.remaps.remove(&dict_id);
+            self.lengths.remove(&dict_id);
+        }
+        let start = self.lengths.get(&dict_id).copied().unwrap_or(0);
+        let mut remap = self.remaps.remove(&dict_id);
+        match stored {
+            CategoryManagerT::U32(d) => add_values(d, values, start, &mut remap, dict_id)?,
+            #[cfg(feature = "default_categorical_8")]
+            CategoryManagerT::U8(d) => add_values(d, values, start, &mut remap, dict_id)?,
+            #[cfg(feature = "extended_categorical")]
+            CategoryManagerT::U16(d) => add_values(d, values, start, &mut remap, dict_id)?,
+            #[cfg(feature = "extended_categorical")]
+            CategoryManagerT::U64(d) => add_values(d, values, start, &mut remap, dict_id)?,
+        }
+        if let Some(remap) = remap {
+            self.remaps.insert(dict_id, remap);
+        }
+        self.lengths.insert(dict_id, start + values.len());
+        Ok(())
+    }
+}
+
+/// Creates an empty dictionary for the declared index type.
+fn new_dictionary(idx_ty: &CategoricalIndexType) -> io::Result<CategoryManagerT> {
+    let dictionary = match idx_ty {
+        CategoricalIndexType::UInt32 => CategoryManagerT::U32(Dictionary::new()),
+        #[cfg(feature = "default_categorical_8")]
+        CategoricalIndexType::UInt8 => CategoryManagerT::U8(Dictionary::new()),
+        #[cfg(feature = "extended_categorical")]
+        CategoricalIndexType::UInt16 => CategoryManagerT::U16(Dictionary::new()),
+        #[cfg(feature = "extended_categorical")]
+        CategoricalIndexType::UInt64 => CategoryManagerT::U64(Dictionary::new()),
+        #[allow(unreachable_patterns)]
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported categorical index type: {:?}", idx_ty),
+            ));
+        }
+    };
+    Ok(dictionary)
+}
+
+/// Creates an empty dictionary with the same index type.
+fn empty_dictionary_like(dictionary: &CategoryManagerT) -> CategoryManagerT {
+    match dictionary {
+        CategoryManagerT::U32(_) => CategoryManagerT::U32(Dictionary::new()),
+        #[cfg(feature = "default_categorical_8")]
+        CategoryManagerT::U8(_) => CategoryManagerT::U8(Dictionary::new()),
+        #[cfg(feature = "extended_categorical")]
+        CategoryManagerT::U16(_) => CategoryManagerT::U16(Dictionary::new()),
+        #[cfg(feature = "extended_categorical")]
+        CategoryManagerT::U64(_) => CategoryManagerT::U64(Dictionary::new()),
+    }
+}
+
+/// Inserts values starting at Arrow dictionary index `start`.
+///
+/// Duplicate values reuse their existing Minarrow codes. The first code
+/// that differs from its Arrow index triggers allocation of a mapping with
+/// identity entries for all preceding indices. Returns `InvalidData` if a
+/// new code exceeds the index type's capacity.
+fn add_values<T: Integer>(
+    dictionary: &Dictionary<T>,
+    values: &[String],
+    start: usize,
+    remap: &mut Option<Vec<usize>>,
+    dict_id: i64,
+) -> io::Result<()> {
+    for (i, value) in values.iter().enumerate() {
+        let code = dictionary.add_cat(value).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("dictionary for id {}: {}", dict_id, e),
+            )
+        })?;
+        let code = Integer::to_usize(code);
+        let position = start + i;
+        match remap {
+            Some(table) => table.push(code),
+            None if code != position => {
+                let mut table: Vec<usize> = (0..position).collect();
+                table.push(code);
+                *remap = Some(table);
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Decodes an Arrow IPC dictionary batch and updates the shared dictionary.
+///
+/// # Errors
+///
+/// Returns an error if the batch data is invalid or exceeds the decode limits.
+/// An undeclared dictionary ID, a delta batch without a base batch, or a code
+/// that exceeds the declared index type's capacity yields `InvalidData`.
 #[inline(always)]
 pub fn handle_dictionary_batch(
     db: &fb::DictionaryBatch,
     body: &[u8],
-    dicts: &mut HashMap<i64, Vec<String>>,
+    dictionaries: &mut IpcDictionaries,
     limits: DecodeLimits,
 ) -> io::Result<()> {
     let is_delta = db.isDelta();
     let dict_id = db.id();
-
-    // Delta dictionaries append to an existing base. Reject if no base exists.
-    if is_delta && !dicts.contains_key(&dict_id) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "delta dictionary for id {} received before base dictionary",
-                dict_id
-            ),
-        ));
-    }
 
     let rec = db
         .data()
@@ -843,25 +1026,7 @@ pub fn handle_dictionary_batch(
     let values =
         parse_dictionary_strings(offs_slice, &body[data_off..data_off + data_len], limits)?;
 
-    if is_delta {
-        // Append new values to the existing dictionary. The is_delta + contains
-        // check above guarantees this entry exists, but we still surface a
-        // proper error rather than panicking if the invariant is ever broken
-        // by future edits.
-        dicts
-            .get_mut(&dict_id)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("delta dictionary base for id {} missing", dict_id),
-                )
-            })?
-            .extend(values);
-    } else {
-        // Replace with new base dictionary
-        dicts.insert(dict_id, values.into_iter().collect());
-    }
-    Ok(())
+    dictionaries.add_batch(dict_id, &values, is_delta)
 }
 
 /// Parse dictionary string values from offset and data buffers.
@@ -930,7 +1095,7 @@ fn parse_dictionary_strings(
 pub fn decode_record_batch(
     rec: &fb::RecordBatch,
     fields: &[Field],
-    dicts: &HashMap<i64, Vec<String>>,
+    dictionaries: &IpcDictionaries,
     shared: SharedBuffer,
     body_start: usize,
     body_len: usize,
@@ -1167,9 +1332,8 @@ pub fn decode_record_batch(
                 make_numeric_array(&field.dtype, data, null_mask)?
             }
 
-            ArrowType::Dictionary(_idx_ty) => {
-                let dict_key = col_idx as i64;
-                let dict_values = dicts.get(&dict_key).ok_or_else(|| {
+            ArrowType::Dictionary(idx_ty) => {
+                let missing = || {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
@@ -1177,7 +1341,9 @@ pub fn decode_record_batch(
                             field.name, col_idx
                         ),
                     )
-                })?;
+                };
+                let dict_id = dictionaries.column_id(col_idx).ok_or_else(missing)?;
+                let dictionary = dictionaries.get(dict_id).ok_or_else(missing)?;
                 let (idx_off, idx_len) = consume_buffer(
                     &buffers,
                     &mut buffer_idx,
@@ -1187,9 +1353,10 @@ pub fn decode_record_batch(
                     corrections,
                 )?;
                 make_categorical_array(
-                    _idx_ty,
+                    idx_ty,
                     shared.slice(idx_off..idx_off + idx_len),
-                    dict_values,
+                    dictionary,
+                    dictionaries.remaps.get(&dict_id).map(Vec::as_slice),
                     null_mask,
                 )?
             }
@@ -1546,62 +1713,96 @@ fn make_numeric_array(
     Ok(array)
 }
 
-/// Create a categorical Array from a SharedBuffer slice.
+/// Builds a categorical array that shares the supplied dictionary.
 fn make_categorical_array(
     idx_ty: &CategoricalIndexType,
     idx_data: SharedBuffer,
-    dict_values: &[String],
+    dictionary: &CategoryManagerT,
+    remap: Option<&[usize]>,
     null_mask: Option<Bitmask>,
 ) -> io::Result<Array> {
-    let unique_values = Vec64::from(dict_values.to_vec());
-    let array = match idx_ty {
-        CategoricalIndexType::UInt32 => {
-            Array::TextArray(TextArray::Categorical32(Arc::new(CategoricalArray::new(
-                minarrow::Buffer::from_shared(idx_data),
-                unique_values,
-                null_mask,
-            ))))
-        }
+    let array = match (idx_ty, dictionary) {
+        (CategoricalIndexType::UInt32, CategoryManagerT::U32(d)) => Array::TextArray(
+            TextArray::Categorical32(categorical_on_dictionary(idx_data, d, remap, null_mask)?),
+        ),
         #[cfg(feature = "default_categorical_8")]
-        CategoricalIndexType::UInt8 => {
-            Array::TextArray(TextArray::Categorical8(Arc::new(CategoricalArray::new(
-                minarrow::Buffer::from_shared(idx_data),
-                unique_values,
-                null_mask,
-            ))))
-        }
+        (CategoricalIndexType::UInt8, CategoryManagerT::U8(d)) => Array::TextArray(
+            TextArray::Categorical8(categorical_on_dictionary(idx_data, d, remap, null_mask)?),
+        ),
         #[cfg(feature = "extended_categorical")]
-        CategoricalIndexType::UInt16 => {
-            Array::TextArray(TextArray::Categorical16(Arc::new(CategoricalArray::new(
-                minarrow::Buffer::from_shared(idx_data),
-                unique_values,
-                null_mask,
-            ))))
-        }
+        (CategoricalIndexType::UInt16, CategoryManagerT::U16(d)) => Array::TextArray(
+            TextArray::Categorical16(categorical_on_dictionary(idx_data, d, remap, null_mask)?),
+        ),
         #[cfg(feature = "extended_categorical")]
-        CategoricalIndexType::UInt64 => {
-            Array::TextArray(TextArray::Categorical64(Arc::new(CategoricalArray::new(
-                minarrow::Buffer::from_shared(idx_data),
-                unique_values,
-                null_mask,
-            ))))
-        }
+        (CategoricalIndexType::UInt64, CategoryManagerT::U64(d)) => Array::TextArray(
+            TextArray::Categorical64(categorical_on_dictionary(idx_data, d, remap, null_mask)?),
+        ),
         #[allow(unreachable_patterns)]
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Unsupported categorical index type: {:?}", idx_ty),
+                format!(
+                    "Categorical index type {:?} does not match the stored dictionary",
+                    idx_ty
+                ),
             ));
         }
     };
     Ok(array)
 }
 
-/// Extracts all Arrow fields from a FlatBuffers Arrow schema message.
-///
-/// Converts FlatBuffers fields to native [`Field`] representations.
+/// Creates a categorical array backed by the shared dictionary.
+/// Reuses the IPC index buffer when the indices match the dictionary codes.
+/// When a mapping is supplied, writes translated codes to a new buffer and
+/// returns `InvalidData` for any non-null index outside the mapping.
+fn categorical_on_dictionary<T: Integer>(
+    idx_data: SharedBuffer,
+    dictionary: &Dictionary<T>,
+    remap: Option<&[usize]>,
+    null_mask: Option<Bitmask>,
+) -> io::Result<Arc<CategoricalArray<T>>> {
+    let codes = minarrow::Buffer::<T>::from_shared(idx_data);
+    let codes = match remap {
+        None => codes,
+        Some(table) => {
+            let mut remapped = Vec64::<T>::with_capacity(codes.len());
+            for (i, code) in codes.iter().enumerate() {
+                // Null entries can contain arbitrary Arrow indices.
+                if !null_mask.as_ref().map_or(true, |m| m.get(i)) {
+                    remapped.push(T::from_usize(0));
+                    continue;
+                }
+                let position = Integer::to_usize(*code);
+                let merged = table.get(position).copied().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "categorical code {} at position {} is outside the dictionary of {} values",
+                            position,
+                            i,
+                            table.len()
+                        ),
+                    )
+                })?;
+                remapped.push(T::from_usize(merged));
+            }
+            minarrow::Buffer::from(remapped)
+        }
+    };
+    Ok(Arc::new(CategoricalArray::new_existing_dict(
+        codes,
+        dictionary.clone(),
+        null_mask,
+    )))
+}
+
+/// Decodes the fields of an Arrow IPC schema and registers their dictionary IDs.
 #[inline(always)]
-pub fn handle_schema_header(af_msg: &fb::Message, limits: DecodeLimits) -> io::Result<Vec<Field>> {
+pub fn handle_schema_header(
+    af_msg: &fb::Message,
+    dictionaries: &mut IpcDictionaries,
+    limits: DecodeLimits,
+) -> io::Result<Vec<Field>> {
     // 1. Validate Flatbuffer version
     let version = af_msg.version();
     match version {
@@ -1646,9 +1847,13 @@ pub fn handle_schema_header(af_msg: &fb::Message, limits: DecodeLimits) -> io::R
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no fields"))?;
     limits.check(fb_fields.len(), limits.max_fields, "schema fields")?;
     let mut fields = Vec::with_capacity(fb_fields.len());
+    let mut column_ids = Vec::with_capacity(fb_fields.len());
     for i in 0..fb_fields.len() {
-        fields.push(convert_flatbuffers_to_arrow_field(&fb_fields.get(i))?);
+        let fb_field = fb_fields.get(i);
+        fields.push(convert_flatbuffers_to_arrow_field(&fb_field)?);
+        column_ids.push(fb_field.dictionary().map(|encoding| encoding.id()));
     }
+    dictionaries.declare_columns(&fields, column_ids)?;
     Ok(fields)
 }
 
@@ -2243,26 +2448,56 @@ mod tests {
         (fb_bytes, body)
     }
 
+    fn categorical_fields() -> Vec<Field> {
+        vec![Field {
+            name: "c".into(),
+            dtype: ArrowType::Dictionary(CategoricalIndexType::UInt32),
+            nullable: false,
+            metadata: Default::default(),
+        }]
+    }
+
+    fn declared_dictionaries() -> IpcDictionaries {
+        let mut dicts = IpcDictionaries::default();
+        dicts
+            .declare_columns(&categorical_fields(), vec![Some(0)])
+            .unwrap();
+        dicts
+    }
+
+    fn stored_values(dicts: &IpcDictionaries, id: i64) -> Vec<String> {
+        #[allow(unreachable_patterns)]
+        match dicts.get(id).expect("stored dictionary") {
+            CategoryManagerT::U32(d) => d.values().to_vec(),
+            other => panic!("expected a u32 dictionary, got {other:?}"),
+        }
+    }
+
+    fn add_dict_batch(dicts: &mut IpcDictionaries, id: i64, is_delta: bool, strings: &[&str]) {
+        let (fb, body) = build_dict_batch(id, is_delta, strings);
+        let batch = flatbuffers::root::<fbm::DictionaryBatch>(&fb).unwrap();
+        handle_dictionary_batch(&batch, &body, dicts, DecodeLimits::default()).unwrap();
+    }
+
     #[test]
     fn test_dictionary_delta_appends() {
-        let mut dicts = HashMap::new();
+        let mut dicts = declared_dictionaries();
 
         // Base dictionary
-        let (fb_base, body_base) = build_dict_batch(0, false, &["red", "green", "blue"]);
-        let base = flatbuffers::root::<fbm::DictionaryBatch>(&fb_base).unwrap();
-        handle_dictionary_batch(&base, &body_base, &mut dicts, DecodeLimits::default()).unwrap();
-        assert_eq!(dicts[&0], vec!["red", "green", "blue"]);
+        add_dict_batch(&mut dicts, 0, false, &["red", "green", "blue"]);
+        assert_eq!(stored_values(&dicts, 0), vec!["red", "green", "blue"]);
 
         // Delta appends new values
-        let (fb_delta, body_delta) = build_dict_batch(0, true, &["yellow", "purple"]);
-        let delta = flatbuffers::root::<fbm::DictionaryBatch>(&fb_delta).unwrap();
-        handle_dictionary_batch(&delta, &body_delta, &mut dicts, DecodeLimits::default()).unwrap();
-        assert_eq!(dicts[&0], vec!["red", "green", "blue", "yellow", "purple"]);
+        add_dict_batch(&mut dicts, 0, true, &["yellow", "purple"]);
+        assert_eq!(
+            stored_values(&dicts, 0),
+            vec!["red", "green", "blue", "yellow", "purple"]
+        );
     }
 
     #[test]
     fn test_dictionary_delta_without_base_errors() {
-        let mut dicts = HashMap::new();
+        let mut dicts = declared_dictionaries();
 
         let (fb_delta, body_delta) = build_dict_batch(0, true, &["orphan"]);
         let delta = flatbuffers::root::<fbm::DictionaryBatch>(&fb_delta).unwrap();
@@ -2279,19 +2514,287 @@ mod tests {
 
     #[test]
     fn test_dictionary_base_replaces() {
-        let mut dicts = HashMap::new();
+        let mut dicts = declared_dictionaries();
 
         // First base
-        let (fb1, body1) = build_dict_batch(0, false, &["a", "b"]);
-        let batch1 = flatbuffers::root::<fbm::DictionaryBatch>(&fb1).unwrap();
-        handle_dictionary_batch(&batch1, &body1, &mut dicts, DecodeLimits::default()).unwrap();
-        assert_eq!(dicts[&0], vec!["a", "b"]);
+        add_dict_batch(&mut dicts, 0, false, &["a", "b"]);
+        let CategoryManagerT::U32(first) = dicts.get(0).unwrap().clone() else {
+            panic!("expected a u32 dictionary");
+        };
+        assert_eq!(stored_values(&dicts, 0), vec!["a", "b"]);
 
-        // Second base replaces
-        let (fb2, body2) = build_dict_batch(0, false, &["x", "y", "z"]);
-        let batch2 = flatbuffers::root::<fbm::DictionaryBatch>(&fb2).unwrap();
-        handle_dictionary_batch(&batch2, &body2, &mut dicts, DecodeLimits::default()).unwrap();
-        assert_eq!(dicts[&0], vec!["x", "y", "z"]);
+        // Existing handles retain the original dictionary values.
+        add_dict_batch(&mut dicts, 0, false, &["x", "y", "z"]);
+        assert_eq!(stored_values(&dicts, 0), vec!["x", "y", "z"]);
+        assert_eq!(first.values(), &["a", "b"]);
+    }
+
+    #[test]
+    fn test_dictionary_for_undeclared_id_errors() {
+        let mut dicts = declared_dictionaries();
+
+        let (fb, body) = build_dict_batch(7, false, &["a", "b"]);
+        let batch = flatbuffers::root::<fbm::DictionaryBatch>(&fb).unwrap();
+        let err = handle_dictionary_batch(&batch, &body, &mut dicts, DecodeLimits::default())
+            .expect_err("a dictionary id missing from the schema must surface as Err");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("not match a dictionary declared"));
+    }
+
+    #[test]
+    fn test_dictionary_delta_extends_the_stored_dictionary() {
+        let mut dicts = declared_dictionaries();
+
+        add_dict_batch(&mut dicts, 0, false, &["a", "b"]);
+        let CategoryManagerT::U32(before) = dicts.get(0).unwrap().clone() else {
+            panic!("expected a u32 dictionary");
+        };
+
+        add_dict_batch(&mut dicts, 0, true, &["c"]);
+        let CategoryManagerT::U32(after) = dicts.get(0).unwrap() else {
+            panic!("expected a u32 dictionary");
+        };
+
+        assert!(before.shares_with(after));
+        assert_eq!(before.values(), &["a", "b", "c"]);
+    }
+
+    #[test]
+    fn test_dictionary_repeated_values_are_merged() {
+        let mut dicts = declared_dictionaries();
+
+        add_dict_batch(&mut dicts, 0, false, &["a", "b", "a"]);
+        assert_eq!(stored_values(&dicts, 0), vec!["a", "b"]);
+        assert_eq!(dicts.remaps.get(&0), Some(&vec![0, 1, 0]));
+
+        // The duplicate occupies an Arrow index, so the delta starts at index 3.
+        add_dict_batch(&mut dicts, 0, true, &["c", "b"]);
+        assert_eq!(stored_values(&dicts, 0), vec!["a", "b", "c"]);
+        assert_eq!(dicts.remaps.get(&0), Some(&vec![0, 1, 0, 2, 1]));
+    }
+
+    #[test]
+    fn test_dictionary_without_repeated_values_has_no_remap() {
+        let mut dicts = declared_dictionaries();
+
+        add_dict_batch(&mut dicts, 0, false, &["a", "b"]);
+        add_dict_batch(&mut dicts, 0, true, &["c"]);
+        assert!(dicts.remaps.is_empty());
+    }
+
+    #[test]
+    fn test_dictionary_delta_positions_ignore_values_added_by_other_arrays() {
+        let mut dicts = declared_dictionaries();
+
+        add_dict_batch(&mut dicts, 0, false, &["a", "b"]);
+        // Simulate a category added by an array that shares the dictionary.
+        let CategoryManagerT::U32(shared) = dicts.get(0).unwrap().clone() else {
+            panic!("expected a u32 dictionary");
+        };
+        shared.add_cat("z").unwrap();
+
+        // Arrow index 2 maps to Minarrow code 3 because "z" occupies code 2.
+        add_dict_batch(&mut dicts, 0, true, &["c"]);
+        assert_eq!(stored_values(&dicts, 0), vec!["a", "b", "z", "c"]);
+        assert_eq!(dicts.remaps.get(&0), Some(&vec![0, 1, 3]));
+    }
+
+    #[test]
+    fn test_categorical_codes_are_remapped_to_merged_entries() {
+        let mut dicts = declared_dictionaries();
+        add_dict_batch(&mut dicts, 0, false, &["a", "b", "a"]);
+
+        // Arrow indices 0 and 2 both refer to "a".
+        let codes = SharedBuffer::from_vec64(
+            [2u32, 1, 0, 2].iter().flat_map(|c| c.to_le_bytes()).collect::<Vec64<u8>>(),
+        );
+        let array = make_categorical_array(
+            &CategoricalIndexType::UInt32,
+            codes,
+            dicts.get(0).unwrap(),
+            dicts.remaps.get(&0).map(Vec::as_slice),
+            None,
+        )
+        .unwrap();
+        let Array::TextArray(TextArray::Categorical32(cat)) = array else {
+            panic!("expected a Categorical32 array");
+        };
+        let strings: Vec<_> = (0..4).map(|i| cat.get_str(i).unwrap()).collect();
+        assert_eq!(strings, vec!["a", "b", "a", "a"]);
+        assert_eq!(cat.data.as_slice(), &[0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn test_columns_declaring_one_id_share_its_dictionary() {
+        let fields = vec![categorical_fields().remove(0), categorical_fields().remove(0)];
+        let mut dicts = IpcDictionaries::default();
+        dicts.declare_columns(&fields, vec![Some(4), Some(4)]).unwrap();
+        assert_eq!(dicts.column_id(0), Some(4));
+        assert_eq!(dicts.column_id(1), Some(4));
+        assert!(dicts.get(4).is_some());
+    }
+
+    /// Builds an IPC schema from column names, index widths and dictionary IDs.
+    fn build_categorical_schema_message(columns: &[(&str, i32, i64)]) -> Vec<u8> {
+        let mut fbb = FlatBufferBuilder::new();
+        let mut fb_fields = Vec::with_capacity(columns.len());
+        for &(name, bit_width, dict_id) in columns {
+            let fb_name = fbb.create_string(name);
+            let children = fbb.create_vector::<flatbuffers::WIPOffset<fbm::Field>>(&[]);
+            let index_type = fbm::Int::create(
+                &mut fbb,
+                &fbm::IntArgs {
+                    bitWidth: bit_width,
+                    is_signed: false,
+                },
+            );
+            let encoding = fbm::DictionaryEncoding::create(
+                &mut fbb,
+                &fbm::DictionaryEncodingArgs {
+                    id: dict_id,
+                    indexType: Some(index_type),
+                    isOrdered: false,
+                    dictionaryKind: fbm::DictionaryKind::DenseArray,
+                },
+            );
+            let utf8 = fbm::Utf8::create(&mut fbb, &fbm::Utf8Args {});
+            fb_fields.push(fbm::Field::create(
+                &mut fbb,
+                &fbm::FieldArgs {
+                    name: Some(fb_name),
+                    nullable: false,
+                    type_type: fbm::Type::Utf8,
+                    type_: Some(utf8.as_union_value()),
+                    dictionary: Some(encoding),
+                    children: Some(children),
+                    custom_metadata: None,
+                },
+            ));
+        }
+        let fields = fbb.create_vector(&fb_fields);
+        let schema = fbm::Schema::create(
+            &mut fbb,
+            &fbm::SchemaArgs {
+                endianness: fbm::Endianness::Little,
+                fields: Some(fields),
+                custom_metadata: None,
+                features: None,
+            },
+        );
+        let msg = fbm::Message::create(
+            &mut fbb,
+            &fbm::MessageArgs {
+                version: fbm::MetadataVersion::V5,
+                header_type: fbm::MessageHeader::Schema,
+                header: Some(schema.as_union_value()),
+                bodyLength: 0,
+                custom_metadata: None,
+            },
+        );
+        fbb.finish(msg, None);
+        fbb.finished_data().to_vec()
+    }
+
+    #[test]
+    fn test_columns_find_dictionaries_through_schema_ids() {
+        #[cfg(feature = "default_categorical_8")]
+        let (second_width, second_bytes) = (8, 1usize);
+        #[cfg(not(feature = "default_categorical_8"))]
+        let (second_width, second_bytes) = (32, 4usize);
+
+        // Use dictionary IDs that differ from the column indices.
+        let schema_bytes =
+            build_categorical_schema_message(&[("first", 32, 9), ("second", second_width, 3)]);
+        let schema_msg = flatbuffers::root::<fbm::Message>(&schema_bytes).unwrap();
+        let mut dicts = IpcDictionaries::default();
+        let fields =
+            handle_schema_header(&schema_msg, &mut dicts, DecodeLimits::default()).unwrap();
+        assert_eq!(dicts.column_id(0), Some(9));
+        assert_eq!(dicts.column_id(1), Some(3));
+
+        add_dict_batch(&mut dicts, 3, false, &["p", "q", "r"]);
+        add_dict_batch(&mut dicts, 9, false, &["x", "y"]);
+
+        let first_codes: [u32; 3] = [1, 0, 1];
+        let second_codes: [u64; 3] = [2, 0, 1];
+        let first_len = first_codes.len() * 4;
+        let second_off = (first_len + 7) & !7;
+        let second_len = second_codes.len() * second_bytes;
+        let mut body = Vec64::<u8>::with_capacity(second_off + second_len);
+        body.extend(first_codes.iter().flat_map(|c| c.to_le_bytes()));
+        body.resize(second_off, 0);
+        body.extend(
+            second_codes
+                .iter()
+                .flat_map(|c| c.to_le_bytes()[..second_bytes].to_vec()),
+        );
+        let body_len = body.len();
+
+        let mut fbb = FlatBufferBuilder::new();
+        let nodes = fbb.create_vector(&[fbm::FieldNode::new(3, 0), fbm::FieldNode::new(3, 0)]);
+        let buffers = fbb.create_vector(&[
+            fbm::Buffer::new(0, 0),
+            fbm::Buffer::new(0, first_len as i64),
+            fbm::Buffer::new(0, 0),
+            fbm::Buffer::new(second_off as i64, second_len as i64),
+        ]);
+        let rb = fbm::RecordBatch::create(
+            &mut fbb,
+            &fbm::RecordBatchArgs {
+                length: 3,
+                nodes: Some(nodes),
+                buffers: Some(buffers),
+                compression: None,
+                variadicBufferCounts: None,
+            },
+        );
+        fbb.finish(rb, None);
+        let rb_bytes = fbb.finished_data().to_vec();
+        let rec = flatbuffers::root::<fbm::RecordBatch>(&rb_bytes).unwrap();
+
+        let (table, _) = decode_record_batch(
+            &rec,
+            &fields,
+            &dicts,
+            SharedBuffer::from_vec64(body),
+            0,
+            body_len,
+            None,
+            DecodeLimits::default(),
+        )
+        .unwrap();
+
+        let strings = |array: &Array| -> Vec<String> {
+            let Array::TextArray(text) = array else {
+                panic!("expected a text array");
+            };
+            (0..3)
+                .map(|i| match text {
+                    TextArray::Categorical32(cat) => cat.get_str(i).unwrap().to_string(),
+                    #[cfg(feature = "default_categorical_8")]
+                    TextArray::Categorical8(cat) => cat.get_str(i).unwrap().to_string(),
+                    other => panic!("unexpected text array {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(strings(&table.cols[0].array), vec!["y", "x", "y"]);
+        assert_eq!(strings(&table.cols[1].array), vec!["r", "p", "q"]);
+    }
+
+    #[cfg(feature = "default_categorical_8")]
+    #[test]
+    fn test_dictionary_id_declared_at_two_widths_errors() {
+        let mut fields = categorical_fields();
+        fields.push(Field {
+            name: "d".into(),
+            dtype: ArrowType::Dictionary(CategoricalIndexType::UInt8),
+            nullable: false,
+            metadata: Default::default(),
+        });
+        let err = IpcDictionaries::default()
+            .declare_columns(&fields, vec![Some(0), Some(0)])
+            .expect_err("one dictionary id at two code widths must surface as Err");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     // -- DecodeLimits enforcement ---------------------------------------------
@@ -2326,7 +2829,7 @@ mod tests {
             nullable: false,
             metadata: Default::default(),
         }];
-        let dicts: HashMap<i64, Vec<String>> = HashMap::new();
+        let dicts = IpcDictionaries::default();
         let shared = SharedBuffer::from_vec(Vec::new());
 
         let err = decode_record_batch(
@@ -2397,7 +2900,7 @@ mod tests {
         let bytes = build_minimal_record_batch_bytes(0, &[validity, bad_data]);
         let rec = flatbuffers::root::<fbm::RecordBatch>(&bytes).unwrap();
         let fields = single_int32_field();
-        let dicts: HashMap<i64, Vec<String>> = HashMap::new();
+        let dicts = IpcDictionaries::default();
         let shared = SharedBuffer::from_vec(Vec::new());
 
         let err = decode_record_batch(
@@ -2423,7 +2926,7 @@ mod tests {
         let bytes = build_minimal_record_batch_bytes(0, &[]);
         let rec = flatbuffers::root::<fbm::RecordBatch>(&bytes).unwrap();
         let fields = single_int32_field();
-        let dicts: HashMap<i64, Vec<String>> = HashMap::new();
+        let dicts = IpcDictionaries::default();
         let shared = SharedBuffer::from_vec(Vec::new());
 
         let err = decode_record_batch(

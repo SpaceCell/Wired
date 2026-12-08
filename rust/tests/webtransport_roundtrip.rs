@@ -22,7 +22,7 @@ use lightstream::models::writers::webtransport::WebTransportTableWriter;
 use lightstream::traits::transport_reader::IPCTransportReader;
 use lightstream::traits::transport_writer::IPCTransportWriter;
 use minarrow::{
-    Array, ArrowType, Bitmask, Buffer, CategoricalArray, Field, FieldArray, FloatArray,
+    Array, ArrowType, Bitmask, Buffer, CategoricalArray, Dictionary, Field, FieldArray, FloatArray,
     IntegerArray, NumericArray, StringArray, Table, TextArray, Vec64,
     ffi::arrow_dtype::CategoricalIndexType,
 };
@@ -80,7 +80,7 @@ fn make_test_table() -> Table {
         },
         Array::TextArray(TextArray::Categorical32(Arc::new(CategoricalArray {
             data: Buffer::from(Vec64::from_slice(&[0u32, 1, 2, 0])),
-            unique_values: Vec64::from(vec![
+            dictionary: Dictionary::from_values(vec![
                 "red".to_string(),
                 "green".to_string(),
                 "blue".to_string(),
@@ -98,7 +98,7 @@ fn make_test_table() -> Table {
         },
         Array::TextArray(TextArray::Categorical8(Arc::new(CategoricalArray {
             data: Buffer::from(Vec64::from_slice(&[0u8, 1, 2, 0])),
-            unique_values: Vec64::from(vec![
+            dictionary: Dictionary::from_values(vec![
                 "red".to_string(),
                 "green".to_string(),
                 "blue".to_string(),
