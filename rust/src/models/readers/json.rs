@@ -44,9 +44,9 @@ pub struct JsonReader<R: BufRead> {
     options: JsonDecodeOptions,
     format: JsonFormat,
     batch_size: usize,
-    /// Set by `batch_on_arrival`. Returns true when the underlying buffered
+    /// Set by `from_pipe`. Returns true when the underlying buffered
     /// reader has no unread input, which ends the current NDJSON batch.
-    drained: Option<fn(&R) -> bool>,
+    buffer_drained: Option<fn(&R) -> bool>,
     /// True once the underlying reader has signalled EOF. Flipped only
     /// by `read_until` returning 0 - never inferred from row count, so a
     /// chunk-full short batch does not look like end-of-stream.
@@ -94,7 +94,7 @@ impl<R: BufRead> JsonReader<R> {
             options,
             format,
             batch_size,
-            drained: None,
+            buffer_drained: None,
             finished: false,
             decoder: TapeDecoder::new(),
             chunk: Vec::new(),
@@ -104,15 +104,18 @@ impl<R: BufRead> JsonReader<R> {
 }
 
 impl<R: Read> JsonReader<BufReader<R>> {
-    /// Ends each NDJSON batch once the buffered input is drained after a
-    /// complete line, in addition to the `batch_size` limit.
-    ///
-    /// Suited to live pipes, where each batch holds the rows delivered so
-    /// far and is available before the writer closes. File readers keep the
-    /// default and fill batches up to `batch_size`.
-    pub fn batch_on_arrival(mut self) -> Self {
-        self.drained = Some(|reader| reader.buffer().is_empty());
-        self
+    /// Creates a reader over a pipe. Each batch ends at `batch_size` rows, or
+    /// earlier once the pipe has no further input after a complete line.
+    pub(crate) fn from_pipe(
+        reader: BufReader<R>,
+        format: JsonFormat,
+        options: JsonDecodeOptions,
+        batch_size: usize,
+    ) -> Self {
+        Self {
+            buffer_drained: Some(|reader| reader.buffer().is_empty()),
+            ..Self::from_reader(reader, format, options, batch_size)
+        }
     }
 }
 
@@ -257,7 +260,7 @@ impl<R: BufRead> JsonReader<R> {
     /// Fill `self.chunk` with up to `batch_size` lines wrapped as a
     /// JSON array body (`[obj1,obj2,...`) - the trailing `]` is added
     /// by the caller once the batch is sealed. Stops on batch size,
-    /// `max_chunk_bytes`, drained input when `batch_on_arrival` is set, or
+    /// `max_chunk_bytes`, drained input for pipe readers, or
     /// EOF; sets `self.finished` only on EOF.
     /// Returns the number of non-blank lines accumulated.
     fn fill_chunk(&mut self) -> io::Result<usize> {
@@ -270,7 +273,7 @@ impl<R: BufRead> JsonReader<R> {
                 break;
             }
             append_ndjson_line(&self.line, &mut self.chunk, &mut line_count);
-            if line_count > 0 && self.drained.is_some_and(|drained| drained(&self.reader)) {
+            if line_count > 0 && self.buffer_drained.is_some_and(|drained| drained(&self.reader)) {
                 break;
             }
         }

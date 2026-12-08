@@ -29,9 +29,9 @@ pub struct CsvReader<R: BufRead> {
     options: CsvDecodeOptions,
     schema: Option<Vec<Field>>,
     batch_size: usize,
-    /// Set by `batch_on_arrival`. Returns true when the underlying buffered
+    /// Set by `from_pipe`. Returns true when the underlying buffered
     /// reader has no unread input, which ends the current batch.
-    drained: Option<fn(&R) -> bool>,
+    buffer_drained: Option<fn(&R) -> bool>,
     finished: bool,
 }
 
@@ -50,15 +50,17 @@ impl CsvReader<StorageReader> {
 }
 
 impl<R: Read> CsvReader<BufReader<R>> {
-    /// Ends each batch once the buffered input is drained after a complete
-    /// data row, in addition to the `batch_size` limit.
-    ///
-    /// Suited to live pipes, where each batch holds the rows delivered so
-    /// far and is available before the writer closes. File readers keep the
-    /// default and fill batches up to `batch_size`.
-    pub fn batch_on_arrival(mut self) -> Self {
-        self.drained = Some(|reader| reader.buffer().is_empty());
-        self
+    /// Creates a reader over a pipe. Each batch ends at `batch_size` rows, or
+    /// earlier once the pipe has no further input after a complete row.
+    pub(crate) fn from_pipe(
+        reader: BufReader<R>,
+        options: CsvDecodeOptions,
+        batch_size: usize,
+    ) -> Self {
+        Self {
+            buffer_drained: Some(|reader| reader.buffer().is_empty()),
+            ..Self::from_reader(reader, options, batch_size)
+        }
     }
 }
 
@@ -70,7 +72,7 @@ impl<R: BufRead> CsvReader<R> {
             options,
             schema: None,
             batch_size,
-            drained: None,
+            buffer_drained: None,
             finished: false,
         }
     }
@@ -181,7 +183,7 @@ impl<R: BufRead> CsvReader<R> {
                 saw_any = true;
                 rows.push(buf.clone());
                 // A header row alone does not end the batch.
-                if rows.len() > header_row && self.drained.is_some_and(|d| d(&self.reader)) {
+                if rows.len() > header_row && self.buffer_drained.is_some_and(|d| d(&self.reader)) {
                     break;
                 }
             }

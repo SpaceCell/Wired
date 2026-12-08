@@ -160,8 +160,7 @@ impl StdinTableReader {
     /// complete row, so rows from a live pipe are emitted as they arrive.
     #[cfg(feature = "csv")]
     pub fn csv(options: CsvDecodeOptions, batch_size: usize) -> Self {
-        let reader = CsvReader::from_reader(BufReader::new(io::stdin()), options, batch_size)
-            .batch_on_arrival();
+        let reader = CsvReader::from_pipe(BufReader::new(io::stdin()), options, batch_size);
         Self::spawn_decoder(move || {
             let mut reader = reader;
             move || reader.next_batch()
@@ -176,13 +175,12 @@ impl StdinTableReader {
     /// Set `options.schema` to the expected schema.
     #[cfg(feature = "json")]
     pub fn ndjson(options: JsonDecodeOptions, batch_size: usize) -> Self {
-        let reader = JsonReader::from_reader(
+        let reader = JsonReader::from_pipe(
             BufReader::new(io::stdin()),
             JsonFormat::Ndjson,
             options,
             batch_size,
-        )
-        .batch_on_arrival();
+        );
         Self::spawn_decoder(move || {
             let mut reader = reader;
             move || reader.next_batch()
