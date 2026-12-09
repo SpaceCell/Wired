@@ -2,6 +2,8 @@
 name = "lightstream"
 version = "0.8.0"
 edition = "2024"
+build = "build.rs"
+links = "lightstream"
 license = "MPL-2.0"
 keywords = [
     "arrow",
