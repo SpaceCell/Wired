@@ -586,23 +586,16 @@ fn is_null_bytes(bytes: &[u8], nulls: &[&'static str]) -> bool {
     false
 }
 
-/// Recognise the standard CSV boolean tokens.
+/// Recognise the boolean words used for schema inference.
+///
+/// Inference types a column as Boolean only when its values are the words
+/// true and false. Single letters such as `F` remain text, and the digits
+/// `0` and `1` infer as integers.
 #[inline]
 fn is_bool_token(bytes: &[u8]) -> bool {
     matches!(
         bytes,
-        b"true"
-            | b"True"
-            | b"TRUE"
-            | b"false"
-            | b"False"
-            | b"FALSE"
-            | b"1"
-            | b"0"
-            | b"t"
-            | b"T"
-            | b"f"
-            | b"F"
+        b"true" | b"True" | b"TRUE" | b"false" | b"False" | b"FALSE"
     )
 }
 
@@ -970,7 +963,7 @@ mod tests {
 
     #[test]
     fn test_decode_basic_csv() {
-        let csv = b"ints,strings,bools\n1,hello,true\n2,,false\n3,world,1\n4,rust,0\n";
+        let csv = b"ints,strings,bools\n1,hello,true\n2,,false\n3,world,TRUE\n4,rust,False\n";
         let opts = CsvDecodeOptions::default();
         let table = decode_csv(Cursor::new(&csv[..]), &opts).unwrap();
 
@@ -1003,6 +996,47 @@ mod tests {
             Array::TextArray(TextArray::String32(arr)) => {
                 assert_eq!(arr.null_mask.as_ref().unwrap().count_ones(), 3); // 3 valid, 1 null
                 assert_eq!(table.cols[1].null_count, 1); // Verify null count is correct
+            }
+            _ => panic!("wrong type"),
+        }
+    }
+
+    #[test]
+    fn infer_single_letter_column_as_text() {
+        let csv = b"tenure\nF\nF\nF\n";
+        let table = decode_csv(Cursor::new(&csv[..]), &CsvDecodeOptions::default()).unwrap();
+        assert_eq!(table.cols[0].field.dtype, ArrowType::String);
+        match &table.cols[0].array {
+            Array::TextArray(TextArray::String32(arr)) => {
+                let text = std::str::from_utf8(&arr.data.as_ref()[..]).unwrap();
+                assert_eq!(text, "FFF");
+            }
+            _ => panic!("wrong type"),
+        }
+    }
+
+    #[test]
+    fn infer_true_false_words_as_boolean() {
+        let csv = b"flag\ntrue\nFALSE\nTrue\nfalse\n";
+        let table = decode_csv(Cursor::new(&csv[..]), &CsvDecodeOptions::default()).unwrap();
+        assert_eq!(table.cols[0].field.dtype, ArrowType::Boolean);
+        match &table.cols[0].array {
+            Array::BooleanArray(arr) => {
+                let actual: Vec<bool> = (0..arr.data.len()).map(|i| arr.data.get(i)).collect();
+                assert_eq!(actual, vec![true, false, true, false]);
+            }
+            _ => panic!("wrong type"),
+        }
+    }
+
+    #[test]
+    fn infer_zero_one_column_as_integer() {
+        let csv = b"flag\n0\n1\n1\n0\n";
+        let table = decode_csv(Cursor::new(&csv[..]), &CsvDecodeOptions::default()).unwrap();
+        assert_eq!(table.cols[0].field.dtype, ArrowType::Int32);
+        match &table.cols[0].array {
+            Array::NumericArray(NumericArray::Int32(arr)) => {
+                assert_eq!(arr.data.as_ref(), &[0, 1, 1, 0]);
             }
             _ => panic!("wrong type"),
         }

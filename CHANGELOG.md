@@ -33,6 +33,7 @@ Notable changes are recorded from 0.5.0 onward.
 - Renamed `models::decoders::ipc::table_stream_decoder` to `models::decoders::ipc::table_decoder`.
 - Renamed `models::encoders::ipc::table_stream` to `models::encoders::ipc::table_encoder`.
 - `ArrowIpcCodec::dicts()` returns `&IpcDictionaries`. The low-level Arrow IPC decoding functions accept `IpcDictionaries` by reference. On Minarrow categorical arrays, use the `dictionary` field to access the shared dictionary and `unique_values()` to read its values.
+- CSV schema inference types a column as Boolean only when its values are the words true and false, in lower, title or upper case. Columns of single letters such as `T` and `F` infer as text, and columns of `0` and `1` infer as integers. Decoding with a supplied Boolean schema still accepts `t`, `f`, `1` and `0`.
 
 ### Fixed
 
