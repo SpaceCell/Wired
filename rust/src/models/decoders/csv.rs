@@ -148,9 +148,6 @@ pub fn decode_csv<R: BufRead>(mut reader: R, options: &CsvDecodeOptions) -> io::
 /// from byte slices into the buffer. Suitable for callers that
 /// already have the CSV in memory (e.g. from `mmap` or
 /// `read_to_end`).
-///
-/// A leading UTF-8 byte order mark is removed before the header or
-/// first data row is read.
 pub fn decode_csv_bytes(buf: &[u8], options: &CsvDecodeOptions) -> io::Result<Table> {
     let CsvDecodeOptions {
         delimiter,
@@ -162,7 +159,7 @@ pub fn decode_csv_bytes(buf: &[u8], options: &CsvDecodeOptions) -> io::Result<Ta
         ref categorical_cols,
     } = *options;
 
-    // Drop a leading UTF-8 byte order mark, ensuring the first column name
+    // Drop UTF-8 byte order mark, ensuring the first column name
     // or first value matches the source text.
     let buf = buf.strip_prefix(UTF8_BYTE_ORDER_MARK).unwrap_or(buf);
 
