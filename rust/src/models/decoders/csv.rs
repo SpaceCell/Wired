@@ -72,6 +72,9 @@ impl Default for CsvDecodeOptions {
 /// Number of data rows sampled for schema type inference.
 const INFER_SAMPLE: usize = 1024;
 
+/// UTF-8 encoding of the byte order mark U+FEFF.
+const UTF8_BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
+
 /// Attempt to read *up to* `batch_size` *data* rows (plus one header row if `has_header`
 /// is still true) from `reader`, and decode them into a single `Table`.  Returns
 /// `Ok(None)` if there are no more rows to read.
@@ -145,6 +148,9 @@ pub fn decode_csv<R: BufRead>(mut reader: R, options: &CsvDecodeOptions) -> io::
 /// from byte slices into the buffer. Suitable for callers that
 /// already have the CSV in memory (e.g. from `mmap` or
 /// `read_to_end`).
+///
+/// A leading UTF-8 byte order mark is removed before the header or
+/// first data row is read.
 pub fn decode_csv_bytes(buf: &[u8], options: &CsvDecodeOptions) -> io::Result<Table> {
     let CsvDecodeOptions {
         delimiter,
@@ -155,6 +161,10 @@ pub fn decode_csv_bytes(buf: &[u8], options: &CsvDecodeOptions) -> io::Result<Ta
         all_as_text,
         ref categorical_cols,
     } = *options;
+
+    // Drop a leading UTF-8 byte order mark, ensuring the first column name
+    // or first value matches the source text.
+    let buf = buf.strip_prefix(UTF8_BYTE_ORDER_MARK).unwrap_or(buf);
 
     // Skip any leading blank lines so the header detection lines up with
     // the first row that actually has data.
@@ -1154,5 +1164,53 @@ mod tests {
             }
             _ => panic!("wrong type"),
         }
+    }
+
+    #[test]
+    fn decode_strips_byte_order_mark() {
+        let csv = b"\xEF\xBB\xBFcountry,value\nAU,1.5\nNZ,2.5\n";
+        let t = decode_csv_bytes(csv, &Default::default()).unwrap();
+        assert_eq!(t.cols[0].field.name, "country");
+        assert_eq!(t.cols[1].field.name, "value");
+        assert_eq!(t.n_rows, 2);
+        match &t.cols[0].array {
+            Array::TextArray(TextArray::String32(arr)) => {
+                let text = std::str::from_utf8(&arr.data.as_ref()[..]).unwrap();
+                assert_eq!(text, "AUNZ");
+            }
+            _ => panic!("wrong type"),
+        }
+        match &t.cols[1].array {
+            Array::NumericArray(NumericArray::Float64(arr)) => {
+                assert_eq!(arr.data.as_ref(), &[1.5, 2.5]);
+            }
+            _ => panic!("wrong type"),
+        }
+    }
+
+    #[test]
+    fn decode_strips_byte_order_mark_headerless() {
+        let csv = b"\xEF\xBB\xBF10,20\n30,40\n";
+        let opts = CsvDecodeOptions {
+            has_header: false,
+            ..Default::default()
+        };
+        let t = decode_csv(Cursor::new(csv.as_ref()), &opts).unwrap();
+        assert_eq!(t.n_rows, 2);
+        match &t.cols[0].array {
+            Array::NumericArray(NumericArray::Int32(arr)) => {
+                assert_eq!(arr.data.as_ref(), &[10, 30]);
+            }
+            _ => panic!("wrong type"),
+        }
+    }
+
+    #[test]
+    fn decode_preserves_header_lacking_byte_order_mark() {
+        let csv = b"country,value\nAU,1.5\n";
+        let t = decode_csv_bytes(csv, &Default::default()).unwrap();
+        assert_eq!(t.cols[0].field.name, "country");
+        assert_eq!(t.cols[1].field.name, "value");
+        assert_eq!(t.n_rows, 1);
     }
 }
