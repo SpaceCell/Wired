@@ -23,7 +23,6 @@ Notable changes are recorded from 0.5.0 onward.
 - `StdinTableReader` reads CSV and NDJSON from stdin in addition to Arrow IPC, via `csv`, `ndjson` and `for_format`. Text decoding runs on a dedicated thread.
 - `StdoutTableWriter` writes CSV and NDJSON to stdout in addition to Arrow IPC, via `csv`, `ndjson` and `for_format`. 
 - The Python binding reads CSV and writes CSV and NDJSON over `stdio:` through these types.
-- The CSV decoder removes a leading UTF-8 byte order mark, giving a clean first column name for file and in-memory sources.
 
 ### Breaking Changes
 

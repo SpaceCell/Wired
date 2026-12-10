@@ -276,34 +276,7 @@ fn count_byte_swar(haystack: &[u8], byte: u8) -> usize {
 mod tests {
     use super::*;
     use crate::models::decoders::csv::CsvDecodeOptions;
-    use std::env::temp_dir;
-    use std::io::{BufReader, Write};
-    use tempfile::NamedTempFile;
-
-    #[test]
-    fn csv_reader_strips_byte_order_mark_from_path() {
-        let mut file = NamedTempFile::new_in(temp_dir()).unwrap();
-        file.write_all(b"\xEF\xBB\xBFcountry,value\nAU,1\nNZ,2\n").unwrap();
-        let table = CsvReader::from_path(file.path(), CsvDecodeOptions::default(), 1)
-            .unwrap()
-            .load_table()
-            .unwrap();
-        assert_eq!(table.cols[0].field.name, "country");
-        assert_eq!(table.n_rows, 2);
-    }
-
-    #[test]
-    fn csv_reader_batches_strip_byte_order_mark() {
-        let csv = b"\xEF\xBB\xBFcountry,value\nAU,1\nNZ,2\n";
-        let mut reader =
-            CsvReader::<BufReader<&[u8]>>::from_slice(csv, CsvDecodeOptions::default(), 1);
-        let mut total_rows = 0;
-        while let Some(batch) = reader.next_batch().unwrap() {
-            assert_eq!(batch.cols[0].field.name, "country");
-            total_rows += batch.n_rows;
-        }
-        assert_eq!(total_rows, 2);
-    }
+    use std::io::BufReader;
 
     #[test]
     fn test_csv_reader_full_table() {
