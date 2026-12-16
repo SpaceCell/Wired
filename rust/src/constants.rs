@@ -149,3 +149,9 @@ pub const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 
 /// Writer identity recorded in the `created_by` field of the Parquet footer.
 pub const PARQUET_CREATED_BY: &str = "parquet_writer-v2";
+
+/// Parquet footer metadata key for the Arrow schema of the written table.
+///
+/// The value is a base64-encoded Arrow IPC schema message, as written by
+/// pyarrow and arrow-rs.
+pub const PARQUET_ARROW_SCHEMA_KEY: &str = "ARROW:schema";

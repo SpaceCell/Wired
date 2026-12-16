@@ -95,6 +95,7 @@ env_logger = { version = "0.11", optional = true }
 # backend.
 object_store = { version = "0.14.1", optional = true, default-features = false, features = ["tokio"] }
 url = { version = "2", optional = true }
+base64 = { version = "0.22", optional = true }
 
 # Tokio's filesystem and multi-threaded runtime are not available on
 # WebAssembly targets.
@@ -167,8 +168,9 @@ lbuffer = ["minarrow/lbuffer"]
 table_metadata = ["minarrow/table_metadata"]
 mmap = ["dep:libc"]
 
-# Adds parquet IO
-parquet = []
+# Adds parquet IO. base64 encodes the Arrow schema that Parquet files
+# record in their `ARROW:schema` metadata.
+parquet = ["dep:base64"]
 
 # CSV reader/writer/encoder/decoder. Pulls in itoa+ryu+memchr for
 # fast formatter and quote scanner, atoi+fast-float2 for SIMD-accelerated

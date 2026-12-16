@@ -973,6 +973,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 name = "lightstream"
 version = "0.8.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "fast-float2",
  "flatbuffers",

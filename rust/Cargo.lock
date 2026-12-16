@@ -2068,6 +2068,7 @@ version = "0.8.0"
 dependencies = [
  "arrow",
  "arrow-flight",
+ "base64 0.22.1",
  "bytes",
  "criterion",
  "env_logger",

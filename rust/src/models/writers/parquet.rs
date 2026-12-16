@@ -12,6 +12,9 @@
 //! - Writes a single-row-group Parquet file with page-chunked columns
 //! - Emits dictionary pages for categorical columns and data pages in fixed-size chunks
 //! - Computes per-page null counts (only) into parquet statistics; tracks page/block offsets in metadata
+//! - Records the table's Arrow schema in the `ARROW:schema` footer metadata, as pyarrow and
+//!   arrow-rs do, so that readers restore Arrow types Parquet stores in a shared form
+//! - Writes `Null` columns as OPTIONAL INT32 columns with the UNKNOWN annotation and no values
 //! - Supports `Compression::{None, Snappy, Zstd}` when enabled via features.
 //! - Supported Encodings:
 //!     * `PLAIN` for primitives and strings
@@ -24,7 +27,9 @@
 //! - Avoid paying ecosystem compile-time penalty when simple read/writes are needed
 //!
 //! ## Limitations
-//! - Focused subset of the spec (no nested types, decimals, maps/lists, etc.)
+//! - Focused subset of the spec (no nested types, maps/lists, etc.)
+//! - `Duration32` and `Interval` columns have no Parquet mapping and return
+//!   `IoError::UnsupportedType`
 //! - One row group per file, which is sufficient for many batch/export workflows
 //!
 //! ## Alternatives
@@ -42,19 +47,29 @@
 //! write_parquet_table(&table, &mut file, Some(Compression::Zstd)).unwrap();
 //! ```
 
+use std::collections::BTreeMap;
 use std::io::{Seek, Write};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use flatbuffers::FlatBufferBuilder;
 #[cfg(feature = "datetime")]
-use minarrow::{Dt, TemporalArray};
-#[cfg(feature = "datetime")]
-use minarrow::ArrowType;
-use minarrow::{Array, NumericArray, Table, TextArray};
+use minarrow::{Dt, TemporalArray, TimeUnit};
+use minarrow::{Array, ArrowType, Field, NumericArray, Table, TextArray};
 
 use crate::compression::{Compression, compress};
-use crate::constants::{PARQUET_CREATED_BY, PARQUET_MAGIC};
+use crate::constants::{
+    CONTINUATION_SENTINEL, PARQUET_ARROW_SCHEMA_KEY, PARQUET_CREATED_BY, PARQUET_MAGIC,
+};
 use crate::error::IoError;
+use crate::models::encoders::ipc::schema::build_flatbuf_schema;
 #[cfg(feature = "large_string")]
 use crate::models::encoders::parquet::data::encode_large_string_plain;
+#[cfg(feature = "extended_numeric_types")]
+use crate::models::encoders::parquet::data::{
+    encode_int8_as_int32_plain, encode_int16_as_int32_plain, encode_uint8_as_int32_plain,
+    encode_uint16_as_int32_plain,
+};
 use crate::models::encoders::parquet::data::{
     encode_bool_bitpacked, encode_float32_plain, encode_float64_plain, encode_int32_plain,
     encode_int64_plain, encode_string_plain, encode_temporal_plain,
@@ -117,11 +132,14 @@ pub fn write_parquet_table<W: Write + Seek>(
         logical_type: None,
     });
     for (i, c) in table.cols.iter().enumerate() {
-        let (physical, logical) = arrow_type_to_parquet(&c.field.dtype).unwrap();
+        let (physical, logical) = arrow_type_to_parquet(&c.field.dtype)?;
         let (precision, scale, type_length) = decimal_schema_fields(&logical, physical);
+        // A Null column is OPTIONAL whatever the field's nullability,
+        // because every row is null.
+        let optional = c.field.nullable || c.field.dtype == ArrowType::Null;
         schema.push(SchemaElement {
             name: c.field.name.clone(),
-            repetition_type: if c.field.nullable { 1 } else { 0 }, // OPTIONAL / REQUIRED
+            repetition_type: if optional { 1 } else { 0 }, // OPTIONAL / REQUIRED
             type_: Some(physical),
             converted_type: logical_to_converted(&logical),
             logical_type: Some(logical),
@@ -201,6 +219,28 @@ pub fn write_parquet_table<W: Write + Seek>(
                     total_uncompressed_size += dict_uncomp;
                     total_compressed_size += dict_comp;
                 }
+                #[cfg(feature = "extended_categorical")]
+                Array::TextArray(TextArray::Categorical16(a)) => {
+                    let (dict_uncomp, dict_comp) = write_dictionary_page(
+                        &mut out,
+                        &mut offset,
+                        a.unique_values().iter().map(|s| s.as_bytes()),
+                        compression,
+                    )?;
+                    total_uncompressed_size += dict_uncomp;
+                    total_compressed_size += dict_comp;
+                }
+                #[cfg(feature = "extended_categorical")]
+                Array::TextArray(TextArray::Categorical64(a)) => {
+                    let (dict_uncomp, dict_comp) = write_dictionary_page(
+                        &mut out,
+                        &mut offset,
+                        a.unique_values().iter().map(|s| s.as_bytes()),
+                        compression,
+                    )?;
+                    total_uncompressed_size += dict_uncomp;
+                    total_compressed_size += dict_comp;
+                }
                 _ => {}
             }
             dictionary_page_offset = Some(dict_offset_before as i64);
@@ -208,22 +248,28 @@ pub fn write_parquet_table<W: Write + Seek>(
             offset = out.stream_position()? as i64;
         }
 
-        // Data page chunking
-        let n = col.len();
-        let mut start = 0;
+        // Data page chunking. A Null column uses the table's row count,
+        // because `Array::Null` does not record a length.
+        let n = if matches!(col.array, Array::Null) { n_rows } else { col.len() };
         let mut col_num_values = 0i64;
 
         let mut recorded_data_page_offset: Option<i64> = None;
 
-        while start < n {
+        // An empty column still writes one empty data page, which gives the
+        // column chunk its data page offset.
+        for start in (0..n.max(1)).step_by(PARQUET_PAGE_CHUNK_SIZE) {
             let end = usize::min(start + PARQUET_PAGE_CHUNK_SIZE, n);
             let len = end - start;
 
-            // rep / def levels for this chunk
-            let def_levels = col.array.null_mask().map_or_else(
-                || vec![true; len],
-                |mask| (start..end).map(|i| mask.get(i)).collect(),
-            );
+            // rep / def levels for this chunk. Every row of a Null column is
+            // null.
+            let def_levels = match &col.array {
+                Array::Null => vec![false; len],
+                _ => col.array.null_mask().map_or_else(
+                    || vec![true; len],
+                    |mask| (start..end).map(|i| mask.get(i)).collect(),
+                ),
+            };
             let has_nulls = def_levels.iter().any(|&v| !v);
             let mut values_raw = Vec::new();
 
@@ -249,6 +295,22 @@ pub fn write_parquet_table<W: Write + Seek>(
             // encode the raw values for this slice
             match &col.array {
                 Array::NumericArray(n) => match n {
+                    #[cfg(feature = "extended_numeric_types")]
+                    NumericArray::Int8(a) => {
+                        encode_valid!(encode_int8_as_int32_plain, &a.data[start..end])
+                    }
+                    #[cfg(feature = "extended_numeric_types")]
+                    NumericArray::Int16(a) => {
+                        encode_valid!(encode_int16_as_int32_plain, &a.data[start..end])
+                    }
+                    #[cfg(feature = "extended_numeric_types")]
+                    NumericArray::UInt8(a) => {
+                        encode_valid!(encode_uint8_as_int32_plain, &a.data[start..end])
+                    }
+                    #[cfg(feature = "extended_numeric_types")]
+                    NumericArray::UInt16(a) => {
+                        encode_valid!(encode_uint16_as_int32_plain, &a.data[start..end])
+                    }
                     NumericArray::Int32(a) if temporal => {
                         encode_valid!(encode_temporal32, &a.data[start..end])?
                     }
@@ -351,7 +413,17 @@ pub fn write_parquet_table<W: Write + Seek>(
                         .collect();
                     encode_dictionary_indices_rle(&idx, &mut values_raw)?
                 }
-                #[cfg(all(feature = "extended_categorical", feature = "large_string"))]
+                #[cfg(feature = "extended_categorical")]
+                Array::TextArray(TextArray::Categorical16(a)) => {
+                    let idx: Vec<u32> = a.data[start..end]
+                        .iter()
+                        .zip(&def_levels)
+                        .filter(|(_, valid)| **valid)
+                        .map(|(&v, _)| v as u32)
+                        .collect();
+                    encode_dictionary_indices_rle(&idx, &mut values_raw)?
+                }
+                #[cfg(feature = "extended_categorical")]
                 Array::TextArray(TextArray::Categorical64(a)) => {
                     let idx: Vec<u32> = a.data[start..end]
                         .iter()
@@ -366,6 +438,8 @@ pub fn write_parquet_table<W: Write + Seek>(
                         })?;
                     encode_dictionary_indices_rle(&idx, &mut values_raw)?;
                 }
+                // A Null column has definition levels only and no value section.
+                Array::Null => {}
                 _ => return Err(IoError::UnsupportedType(format!("array {:?}", col.array))),
             }
 
@@ -440,7 +514,6 @@ pub fn write_parquet_table<W: Write + Seek>(
             col_num_values += len as i64;
             total_uncompressed_size += header_len + uncompressed_page_size as i64;
             total_compressed_size += header_len + compressed_page_size as i64;
-            start = end;
         }
 
         // column-chunk metadata
@@ -481,7 +554,7 @@ pub fn write_parquet_table<W: Write + Seek>(
         schema,
         num_rows: n_rows_i64,
         row_groups,
-        key_value_metadata: None,
+        key_value_metadata: Some(arrow_schema_metadata(table)?),
         created_by: Some(PARQUET_CREATED_BY.into()),
     }
     .write(&mut out)?;
@@ -490,6 +563,52 @@ pub fn write_parquet_table<W: Write + Seek>(
 }
 
 // Helpers
+
+/// Build the `ARROW:schema` footer metadata for `table`.
+///
+/// pyarrow and arrow-rs record the Arrow schema of the written table as a
+/// base64-encoded IPC schema message, framed with the continuation marker
+/// and the message length. Readers use it to restore the Arrow types that
+/// Parquet stores in a shared form, such as categoricals, Date64, durations,
+/// seconds units and timezone names.
+///
+/// The Arrow format defines TIME as 32-bit for seconds and milliseconds and
+/// 64-bit for microseconds and nanoseconds. TIME fields are therefore
+/// recorded at the width their unit requires, which keeps the schema
+/// readable by other Arrow implementations.
+fn arrow_schema_metadata(table: &Table) -> Result<BTreeMap<String, String>, IoError> {
+    let fields: Vec<Field> = table
+        .cols
+        .iter()
+        .map(|c| {
+            let field = c.field.as_ref().clone();
+            #[cfg(feature = "datetime")]
+            let field = match &field.dtype {
+                ArrowType::DateTime(Dt::Time32(unit) | Dt::Time64(unit)) => {
+                    let dt = match unit {
+                        TimeUnit::Seconds | TimeUnit::Milliseconds => Dt::Time32(*unit),
+                        _ => Dt::Time64(*unit),
+                    };
+                    Field::new(field.name.clone(), ArrowType::DateTime(dt), field.nullable, None)
+                }
+                _ => field,
+            };
+            field
+        })
+        .collect();
+    let mut fbb = FlatBufferBuilder::new();
+    let message = build_flatbuf_schema(&mut fbb, &fields)?;
+
+    let mut framed = Vec::with_capacity(8 + message.len());
+    framed.extend_from_slice(&CONTINUATION_SENTINEL.to_le_bytes());
+    framed.extend_from_slice(&(message.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&message);
+
+    Ok(BTreeMap::from([(
+        PARQUET_ARROW_SCHEMA_KEY.to_string(),
+        BASE64_STANDARD.encode(&framed),
+    )]))
+}
 
 /// Extract precision, scale, and type_length for decimal schema elements.
 /// Non-decimal types return `(None, None, None)`.
@@ -574,7 +693,10 @@ fn is_dictionary(arr: &Array) -> bool {
     matches!(
         arr,
         Array::TextArray(
-            TextArray::Categorical8(_) | TextArray::Categorical32(_) | TextArray::Categorical64(_)
+            TextArray::Categorical8(_)
+                | TextArray::Categorical16(_)
+                | TextArray::Categorical32(_)
+                | TextArray::Categorical64(_)
         )
     )
 }
@@ -603,6 +725,11 @@ fn is_dictionary(arr: &Array) -> bool {
 /// we fall back to emitting *one* bit-packed run (multiples of 8, padded).
 pub fn encode_levels_rle(levels: &[bool]) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
+
+    // An empty page has no levels to encode.
+    if levels.is_empty() {
+        return out;
+    }
 
     // Check for single-value run
     if levels.iter().all(|&b| b == levels[0]) {
