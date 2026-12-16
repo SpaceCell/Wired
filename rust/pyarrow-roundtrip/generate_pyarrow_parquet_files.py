@@ -16,6 +16,12 @@ lightstream's own encoder:
   - pyarrow_temporal_decimal.parquet: date, time, timestamp and decimal
     columns with nulls, written with pyarrow's defaults. Nanosecond units
     and decimals exercise the LogicalType annotation
+  - pyarrow_all_types.parquet, pyarrow_all_types_no_nulls.parquet and
+    pyarrow_all_types_empty.parquet: one column for every Minarrow column
+    type, with nulls, without nulls and with no rows, uncompressed.
+    tests/parquet_column_types.rs reads them and compares them with its own
+    table of the same values, and validate_lightstream_parquet.py compares
+    them with the files Lightstream writes from that table
 
 The fixtures are committed alongside this script. Run from rust/ to
 regenerate them:
@@ -85,6 +91,73 @@ def temporal_decimal_table() -> pa.Table:
     )
 
 
+ALL_TYPES_ROWS = 10
+
+
+def all_types_table(n_rows: int, nulls: bool) -> pa.Table:
+    """One column for every Minarrow column type, matching all_types_table in
+    tests/parquet_column_types.rs. With nulls, every third row from row one
+    is null."""
+
+    def values(value, typ):
+        return pa.array(
+            [None if nulls and i % 3 == 1 else value(i) for i in range(n_rows)],
+            type=typ,
+        )
+
+    def categorical(index_type):
+        indices = values(lambda i: i % 3, index_type)
+        return pa.DictionaryArray.from_arrays(indices, pa.array(["red", "green", "blue"]))
+
+    def decimal(unscaled, typ):
+        return values(lambda i: Decimal(unscaled(i)).scaleb(-typ.scale), typ)
+
+    return pa.table(
+        {
+            "null": pa.nulls(n_rows),
+            "bool": values(lambda i: i % 2 == 0, pa.bool_()),
+            "int8": values(lambda i: i * 3 - 7, pa.int8()),
+            "int16": values(lambda i: i * 300 - 1_000, pa.int16()),
+            "int32": values(lambda i: i * 100_003 - 7, pa.int32()),
+            "int64": values(lambda i: -i * 1_000_000_007, pa.int64()),
+            "uint8": values(lambda i: i * 20 + 1, pa.uint8()),
+            "uint16": values(lambda i: i * 6_000 + 1, pa.uint16()),
+            "uint32": values(lambda i: i * 400_000_001, pa.uint32()),
+            "uint64": values(lambda i: (1 << 40) + i, pa.uint64()),
+            "float32": values(lambda i: i * 0.5 - 1.0, pa.float32()),
+            "float64": values(lambda i: i * 0.25 - 2.0, pa.float64()),
+            "string": values(lambda i: f"s{i}", pa.string()),
+            "large_string": values(lambda i: f"L{i}", pa.large_string()),
+            "cat8": categorical(pa.uint8()),
+            "cat16": categorical(pa.uint16()),
+            "cat32": categorical(pa.uint32()),
+            "cat64": categorical(pa.uint64()),
+            "date32": values(lambda i: 19_000 + i, pa.date32()),
+            "date64": values(lambda i: (19_000 + i) * 86_400_000, pa.date64()),
+            "ts_s": values(lambda i: 1_700_000_000 + i, pa.timestamp("s")),
+            "ts_ms": values(lambda i: 1_700_000_000_000 + i * 1_001, pa.timestamp("ms")),
+            "ts_us": values(lambda i: 1_700_000_000_000 + i * 1_001, pa.timestamp("us")),
+            "ts_ns": values(lambda i: 1_700_000_000_000 + i * 1_001, pa.timestamp("ns")),
+            "ts_us_tz": values(
+                lambda i: 1_700_000_000_000 + i * 1_001,
+                pa.timestamp("us", tz="America/New_York"),
+            ),
+            "time32_s": values(lambda i: i * 61, pa.time32("s")),
+            "time32_ms": values(lambda i: i * 61_001, pa.time32("ms")),
+            "time64_us": values(lambda i: i * 61_000_001, pa.time64("us")),
+            "time64_ns": values(lambda i: i * 61_000_000_001, pa.time64("ns")),
+            "duration_s": values(lambda i: i * 1_000 - 3, pa.duration("s")),
+            "duration_ms": values(lambda i: i * 1_000 - 3, pa.duration("ms")),
+            "duration_us": values(lambda i: i * 1_000 - 3, pa.duration("us")),
+            "duration_ns": values(lambda i: i * 1_000 - 3, pa.duration("ns")),
+            "dec32": decimal(lambda i: i * 125 - 500, pa.decimal32(7, 2)),
+            "dec64": decimal(lambda i: i * 1_000_003 - 7, pa.decimal64(18, 4)),
+            "dec128": decimal(lambda i: (i - 5) * 10**21, pa.decimal128(38, 6)),
+            "dec128_p10": decimal(lambda i: i * 99 - 3, pa.decimal128(10, 2)),
+        }
+    )
+
+
 def main() -> None:
     simple = simple_table()
     pq.write_table(simple, os.path.join(OUT_DIR, "pyarrow_simple.parquet"))
@@ -112,6 +185,16 @@ def main() -> None:
         temporal_decimal_table(),
         os.path.join(OUT_DIR, "pyarrow_temporal_decimal.parquet"),
     )
+    for suffix, n_rows, nulls in (
+        ("", ALL_TYPES_ROWS, True),
+        ("_no_nulls", ALL_TYPES_ROWS, False),
+        ("_empty", 0, True),
+    ):
+        pq.write_table(
+            all_types_table(n_rows, nulls),
+            os.path.join(OUT_DIR, f"pyarrow_all_types{suffix}.parquet"),
+            compression="none",
+        )
     for name in sorted(os.listdir(OUT_DIR)):
         if name.startswith("pyarrow_") and name.endswith(".parquet"):
             print(f"wrote {name}")
