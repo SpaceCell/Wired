@@ -441,7 +441,7 @@ impl SchemaElement {
         }
 
         // [10] LogicalType - a union struct whose single set field selects
-        // the annotation. Empty structs mark STRING and DATE. TIME and
+        // the annotation. Empty structs mark STRING, DATE and UNKNOWN. TIME and
         // TIMESTAMP carry isAdjustedToUTC and a TimeUnit union. INTEGER
         // carries the bit width and sign. DECIMAL carries scale then
         // precision.
@@ -515,6 +515,7 @@ fn logical_type_union_id(logical: &ParquetLogicalType) -> Option<i16> {
         | ParquetLogicalType::TimestampMicros { .. }
         | ParquetLogicalType::TimestampNanos { .. } => 8,
         ParquetLogicalType::IntType { .. } => 10,
+        ParquetLogicalType::Unknown => 11,
     })
 }
 

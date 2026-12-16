@@ -55,22 +55,56 @@ pub fn decode_uint32_as_int32_plain(buf: &[u8]) -> Result<Vec64<u32>, IoError> {
         .collect())
 }
 
-/// Decode a plain `UINT8` buffer into a `Vec64<u8>`.
+/// Decode a plain `INT32` buffer annotated `INT(8, true)` into a `Vec64<i8>`.
+///
+/// Returns `IoError::Format` for a value outside the 8-bit range.
 #[cfg(feature = "extended_numeric_types")]
-pub fn decode_uint8_as_int32_plain(buf: &[u8]) -> Result<Vec64<u8>, IoError> {
-    Ok(buf.iter().copied().collect())
+pub fn decode_int8_as_int32_plain(buf: &[u8]) -> Result<Vec64<i8>, IoError> {
+    decode_int32_plain(buf)?
+        .iter()
+        .map(|&v| {
+            i8::try_from(v).map_err(|_| IoError::Format(format!("INT(8) value {v} out of range")))
+        })
+        .collect()
 }
 
-/// Decode a plain `UINT16` buffer into a `Vec64<u16>`.
+/// Decode a plain `INT32` buffer annotated `INT(16, true)` into a `Vec64<i16>`.
+///
+/// Returns `IoError::Format` for a value outside the 16-bit range.
+#[cfg(feature = "extended_numeric_types")]
+pub fn decode_int16_as_int32_plain(buf: &[u8]) -> Result<Vec64<i16>, IoError> {
+    decode_int32_plain(buf)?
+        .iter()
+        .map(|&v| {
+            i16::try_from(v).map_err(|_| IoError::Format(format!("INT(16) value {v} out of range")))
+        })
+        .collect()
+}
+
+/// Decode a plain `INT32` buffer annotated `INT(8, false)` into a `Vec64<u8>`.
+///
+/// Returns `IoError::Format` for a value outside the unsigned 8-bit range.
+#[cfg(feature = "extended_numeric_types")]
+pub fn decode_uint8_as_int32_plain(buf: &[u8]) -> Result<Vec64<u8>, IoError> {
+    decode_int32_plain(buf)?
+        .iter()
+        .map(|&v| {
+            u8::try_from(v).map_err(|_| IoError::Format(format!("UINT(8) value {v} out of range")))
+        })
+        .collect()
+}
+
+/// Decode a plain `INT32` buffer annotated `INT(16, false)` into a `Vec64<u16>`.
+///
+/// Returns `IoError::Format` for a value outside the unsigned 16-bit range.
 #[cfg(feature = "extended_numeric_types")]
 pub fn decode_uint16_as_int32_plain(buf: &[u8]) -> Result<Vec64<u16>, IoError> {
-    if !buf.len().is_multiple_of(2) {
-        return Err(IoError::Format("buffer len % 2 != 0".into()));
-    }
-    Ok(buf
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-        .collect())
+    decode_int32_plain(buf)?
+        .iter()
+        .map(|&v| {
+            u16::try_from(v).map_err(|_| IoError::Format(format!("UINT(16) value {v} out of range")))
+        })
+        .collect()
 }
 
 /// Decode a plain `UINT64` buffer into a `Vec64<u64>`.

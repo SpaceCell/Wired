@@ -49,6 +49,22 @@ pub fn encode_uint64_as_int64_plain(data: &[u64], out: &mut Vec<u8>) {
 }
 
 #[cfg(feature = "extended_numeric_types")]
+/// Encode `i8` values as `i32` little-endian using Parquet plain format, appending to `out`.
+pub fn encode_int8_as_int32_plain(data: &[i8], out: &mut Vec<u8>) {
+    for &v in data {
+        out.extend_from_slice(&(v as i32).to_le_bytes());
+    }
+}
+
+#[cfg(feature = "extended_numeric_types")]
+/// Encode `i16` values as `i32` little-endian using Parquet plain format, appending to `out`.
+pub fn encode_int16_as_int32_plain(data: &[i16], out: &mut Vec<u8>) {
+    for &v in data {
+        out.extend_from_slice(&(v as i32).to_le_bytes());
+    }
+}
+
+#[cfg(feature = "extended_numeric_types")]
 /// Encode `u8` values as `u32` little-endian using Parquet plain format, appending to `out`.
 pub fn encode_uint8_as_int32_plain(data: &[u8], out: &mut Vec<u8>) {
     for &v in data {
