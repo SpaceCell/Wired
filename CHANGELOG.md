@@ -23,10 +23,13 @@ Notable changes are recorded from 0.5.0 onward.
 - `StdinTableReader` reads CSV and NDJSON from stdin in addition to Arrow IPC, via `csv`, `ndjson` and `for_format`. Text decoding runs on a dedicated thread.
 - `StdoutTableWriter` writes CSV and NDJSON to stdout in addition to Arrow IPC, via `csv`, `ndjson` and `for_format`. 
 - The Python binding reads CSV and writes CSV and NDJSON over `stdio:` through these types.
+- The Parquet writer and reader cover every Minarrow column type with a Parquet mapping, including `Null`, 8 and 16-bit integers, categoricals of every index width, durations and empty tables. Null masks round-trip for every type.
+- Parquet files record the Arrow schema of the written table in the `ARROW:schema` footer metadata, as pyarrow and arrow-rs do. The reader restores each column's original Arrow type from this metadata when the type maps to the stored Parquet column, including categoricals, `Date64`, seconds units, timezone names, durations and `Decimal128` columns of low precision.
 
 ### Breaking Changes
 
 - The accept functions of the transports with a request path return that path before the connection's halves, for example `/prices`: `WebSocketTransport::accept` and `accept_tls`, `SyncWebSocketTransport::accept`, `HttpTransport::accept` and `accept_tls`, and `WebTransport::accept`. The `Transport` trait implementations still return the halves only, because the trait covers transports without a request path.
+- Parquet files that record an Arrow schema read back with the recorded Arrow type. String columns in files written by Polars, which records them as `large_string`, read as `LargeString` under the `large_string` feature, as they do in pyarrow.
 - Renamed `TableStreamDecoder` to `TableDecoder`. Decoding is now synchronous, with readers responsible for I/O. `TableDecoder::new` no longer accepts a source. Readers fill `spare_uninit`, commit bytes with `advance` and call `decode_next`, which returns `TableDecodeResult`.
 - Moved the `Stream` implementation and `read_keyed` from the decoder to `TableReader`, which owns the `AsyncRead` source.
 - Renamed `TableStreamEncoder` to `TableEncoder`.
@@ -38,6 +41,8 @@ Notable changes are recorded from 0.5.0 onward.
 
 - Arrow IPC readers resolve dictionaries by schema ID and map indices for duplicate dictionary values to a single category code.
 - Corrected the TLS documentation for `WebSocketTableReader` and `WebSocketTableWriter`. Their `connect` methods reject `wss://` URLs with `io::ErrorKind::InvalidInput`. Use `connect_tls` with a caller-supplied `rustls::ClientConfig` for `wss://` connections.
+- The Parquet writer no longer panics on `Null` columns or on tables with no rows, and returns `IoError::UnsupportedType` for column types without a Parquet mapping.
+- Parquet categorical columns read back as categoricals with their original index width, rather than as strings.
 - `TableStreamWriter::finish` now writes the Stream protocol end-of-stream marker when no tables have been written. Empty streams previously didn't produce any bytes, which `TableReader` rejected as truncated.
 
 ## v0.8.0 27 Oct 2026
