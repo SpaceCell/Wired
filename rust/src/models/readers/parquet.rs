@@ -16,35 +16,52 @@
 //!   `RLE` booleans. Dictionary-encoded columns of any physical type are
 //!   expanded on read.
 //! - Optional feature-gated Snappy / Zstd compression
-//! - Type maps to Arrow/Minarrow - {i32, i64, u32, u64, f32, f64, bool, utf8
-//!   dictionary<u32/u64, and date32/date64 via `datetime` feature}
+//! - Type maps to Arrow/Minarrow - {null, 8 to 64-bit integers, f32, f64,
+//!   bool, utf8, categorical, decimals, and temporal types via the
+//!   `datetime` feature}
 //! - No nested type support
 //! - Works with any `Read + Seek`
 //! - Reads into memory - no mmap zero-copy like IPC at the present time.
 //!
 //! ## Types
-//! The schema element decides the column type: its physical type plus the
-//! `LogicalType` annotation, or the legacy converted type when that is all
-//! the writer recorded. Page encodings do not take part, so a
-//! dictionary-encoded column reads as the type its schema element names.
-//! Categorical columns written by lightstream therefore come back as UTF8
-//! string columns. UTF8 columns use 32-bit offsets and widen to
-//! `LargeString` only when the column's data outgrows them.
+//! The schema element decides the stored column type: its physical type plus
+//! the `LogicalType` annotation, or the legacy converted type when that is
+//! all the writer recorded. Page encodings do not take part, so a
+//! dictionary-encoded column reads as the type of its schema element.
+//!
+//! Parquet stores several Arrow types in a shared form, for example
+//! categoricals as UTF8 strings, Date64 as DATE days and seconds as
+//! milliseconds. Files written by lightstream, pyarrow and arrow-rs record
+//! the original Arrow schema in the `ARROW:schema` footer metadata. When a
+//! field's original type maps to the stored Parquet type, the column reads
+//! back as the original type, following pyarrow. Otherwise the stored type
+//! applies. UTF8 columns use 32-bit offsets and widen to `LargeString` only
+//! when the column's data outgrows them.
 //!
 //! ## Outputs
 //! On success returns a fully materialised `Table`; otherwise yields an `IOError`
 //! for malformed footers/headers, unsupported encodings, or truncated pages.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::TryInto;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+use crate::AFMessage;
 use crate::compression::{Compression, decompress};
-use crate::constants::PARQUET_MAGIC;
+use crate::constants::{CONTINUATION_SENTINEL, PARQUET_ARROW_SCHEMA_KEY, PARQUET_MAGIC};
 use crate::error::IoError;
+use crate::models::decoders::ipc::parser::convert_flatbuffers_to_arrow_field;
 #[cfg(feature = "datetime")]
 use crate::models::decoders::parquet::{decode_datetime32_plain, decode_datetime64_plain};
+#[cfg(feature = "extended_numeric_types")]
+use crate::models::decoders::parquet::{
+    decode_int8_as_int32_plain, decode_int16_as_int32_plain, decode_uint8_as_int32_plain,
+    decode_uint16_as_int32_plain,
+};
 use crate::models::decoders::parquet::{
     decode_dictionary_indices_rle, decode_float32_plain, decode_float64_plain, decode_int32_plain,
     decode_int64_plain, decode_string_plain, decode_uint32_as_int32_plain,
@@ -54,9 +71,13 @@ use crate::models::encoders::parquet::metadata::{
     ColumnChunkMeta, ColumnMetadata, DataPageHeader, DataPageHeaderV2, DictionaryPageHeader,
     FileMetaData, PageHeader, PageType, RowGroupMeta, SchemaElement, Statistics,
 };
+#[cfg(feature = "datetime")]
+use crate::models::types::parquet::temporal_unit_scale;
 use crate::models::types::parquet::{
-    ParquetEncoding, ParquetLogicalType, ParquetPhysicalType, parquet_to_arrow_type,
+    ParquetEncoding, ParquetLogicalType, ParquetPhysicalType, arrow_type_to_parquet,
+    parquet_to_arrow_type,
 };
+use minarrow::ffi::arrow_dtype::CategoricalIndexType;
 use minarrow::{
     Array, ArrowType, Bitmask, BooleanArray, CategoricalArray, Field, FieldArray, FloatArray, IntegerArray,
     NumericArray, StringArray, Table, TextArray, Vec64, vec64,
@@ -83,6 +104,51 @@ fn logical_type_from_schema(se: &SchemaElement) -> Option<ParquetLogicalType> {
         return Some(ParquetLogicalType::Decimal { precision, scale });
     }
     ParquetLogicalType::from_converted_type(se.converted_type)
+}
+
+/// Read the Arrow schema fields from the `ARROW:schema` footer metadata.
+///
+/// The value is a base64-encoded Arrow IPC schema message, framed with the
+/// continuation marker and the message length. Writers that predate the
+/// continuation marker frame it with the length alone. The function returns
+/// one entry per field in schema order, with `None` for fields the IPC
+/// decoder does not support. A missing or unreadable entry returns an empty
+/// list, and every column then reads as its stored Parquet type.
+fn arrow_schema_fields(meta: &FileMetaData) -> Vec<Option<Field>> {
+    let Some(encoded) = meta
+        .key_value_metadata
+        .as_ref()
+        .and_then(|kv| kv.get(PARQUET_ARROW_SCHEMA_KEY))
+    else {
+        return Vec::new();
+    };
+    let Ok(framed) = BASE64_STANDARD.decode(encoded) else {
+        return Vec::new();
+    };
+    let length_at = if framed.get(..4) == Some(&CONTINUATION_SENTINEL.to_le_bytes()[..]) {
+        4
+    } else {
+        0
+    };
+    let message = framed
+        .get(length_at..length_at + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+        .and_then(|len| framed.get(length_at + 4..length_at + 4 + len));
+    let Some(schema) = message
+        .and_then(|m| flatbuffers::root::<AFMessage>(m).ok())
+        .and_then(|msg| msg.header_as_schema())
+    else {
+        return Vec::new();
+    };
+    schema
+        .fields()
+        .map(|fields| {
+            fields
+                .iter()
+                .map(|f| convert_flatbuffers_to_arrow_field(&f).ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Decode a FIXED_LEN_BYTE_ARRAY decimal buffer into unscaled values.
@@ -193,6 +259,15 @@ fn read_parquet_impl<R: Read + Seek>(
         .filter_map(|se| se.type_.map(|ty| (se, ty)))
         .collect();
 
+    // The original Arrow fields, aligned with the leaves when the file
+    // records one Arrow field per leaf.
+    let arrow_fields = arrow_schema_fields(&meta);
+    let arrow_fields = if arrow_fields.len() == leaves.len() {
+        arrow_fields
+    } else {
+        Vec::new()
+    };
+
     // Validate projection names against schema before reading any data
     if let Some(ref proj) = projection {
         for name in proj {
@@ -243,7 +318,23 @@ fn read_parquet_impl<R: Read + Seek>(
             }
         };
 
-        let ty = parquet_to_arrow_type(physical, logical_type_from_schema(leaf))?;
+        // The original Arrow type applies when its own Parquet mapping is
+        // the stored physical and logical type, which rules out metadata
+        // that disagrees with the column it describes.
+        let logical = logical_type_from_schema(leaf);
+        let stored = (
+            physical,
+            logical.clone().unwrap_or(ParquetLogicalType::NoneType),
+        );
+        let ty = match arrow_fields.get(col_idx).and_then(Option::as_ref) {
+            Some(field)
+                if field.name == leaf.name
+                    && arrow_type_to_parquet(&field.dtype).is_ok_and(|m| m == stored) =>
+            {
+                field.dtype.clone()
+            }
+            _ => parquet_to_arrow_type(physical, logical)?,
+        };
         let layout = ValueLayout::of(physical, leaf.type_length)?;
 
         let mut def_levels: Vec<bool> = Vec::new();
@@ -380,8 +471,8 @@ fn read_parquet_impl<R: Read + Seek>(
             )));
         }
 
-        let null_count = def_levels.iter().filter(|&&b| !b).count();
         let array = decode_column(&ty, physical, layout, &values, def_levels.len(), def_levels)?;
+        let null_count = array.null_count();
 
         columns.push(FieldArray {
             field: Field {
@@ -607,8 +698,9 @@ fn read_data_page_v2<R: Read>(
 ///
 /// `buf` holds one entry per row in the layout the PLAIN decoders expect,
 /// with a zero entry under each null. `physical` and `layout` describe the
-/// entries for types with more than one storage form, which for now means
-/// decimals stored as INT32, INT64 or FIXED_LEN_BYTE_ARRAY.
+/// entries for types with more than one storage form, which are decimals
+/// stored as INT32, INT64 or FIXED_LEN_BYTE_ARRAY, and temporal types stored
+/// as INT32 or INT64.
 #[cfg_attr(not(feature = "decimal"), allow(unused_variables))]
 fn decode_column(
     ty: &ArrowType,
@@ -621,7 +713,26 @@ fn decode_column(
     let mask = Some(Bitmask::from_bools(&def_levels));
 
     Ok(match ty {
+        // A Null column has definition levels only.
+        ArrowType::Null => Array::Null,
+
         // numerics
+        #[cfg(feature = "extended_numeric_types")]
+        ArrowType::Int8 => Array::NumericArray(NumericArray::Int8(Arc::new(
+            IntegerArray::from_vec64(decode_int8_as_int32_plain(buf)?, mask),
+        ))),
+        #[cfg(feature = "extended_numeric_types")]
+        ArrowType::Int16 => Array::NumericArray(NumericArray::Int16(Arc::new(
+            IntegerArray::from_vec64(decode_int16_as_int32_plain(buf)?, mask),
+        ))),
+        #[cfg(feature = "extended_numeric_types")]
+        ArrowType::UInt8 => Array::NumericArray(NumericArray::UInt8(Arc::new(
+            IntegerArray::from_vec64(decode_uint8_as_int32_plain(buf)?, mask),
+        ))),
+        #[cfg(feature = "extended_numeric_types")]
+        ArrowType::UInt16 => Array::NumericArray(NumericArray::UInt16(Arc::new(
+            IntegerArray::from_vec64(decode_uint16_as_int32_plain(buf)?, mask),
+        ))),
         ArrowType::Int32 => Array::NumericArray(NumericArray::Int32(Arc::new(
             IntegerArray::from_vec64(decode_int32_plain(buf)?, mask),
         ))),
@@ -668,22 +779,116 @@ fn decode_column(
             })))
         }
 
-        // temporal. DATE and TIME(MILLIS) are INT32, every other unit INT64.
+        // categoricals, stored as UTF8 strings. The dictionary is rebuilt in
+        // order of first appearance, and null rows take index 0 under the
+        // null mask.
+        ArrowType::Dictionary(idx_ty) => {
+            let (offsets, data) = decode_string_plain(buf, len)?;
+            let mut lookup: HashMap<&[u8], u32> = HashMap::new();
+            let mut dict: Vec<Vec<u8>> = Vec::new();
+            let mut idx: Vec64<u32> = Vec64::with_capacity(len);
+            for (row, &valid) in def_levels.iter().enumerate() {
+                if !valid {
+                    idx.push(0);
+                    continue;
+                }
+                let value = &data[offsets[row] as usize..offsets[row + 1] as usize];
+                let next = dict.len() as u32;
+                let code = *lookup.entry(value).or_insert_with(|| {
+                    dict.push(value.to_vec());
+                    next
+                });
+                idx.push(code);
+            }
+            let capacity = match idx_ty {
+                #[cfg(feature = "default_categorical_8")]
+                CategoricalIndexType::UInt8 => u8::MAX as usize + 1,
+                #[cfg(feature = "extended_categorical")]
+                CategoricalIndexType::UInt16 => u16::MAX as usize + 1,
+                _ => u32::MAX as usize,
+            };
+            if dict.len() > capacity {
+                return Err(IoError::Format(format!(
+                    "{} categories exceed the {idx_ty:?} categorical index",
+                    dict.len()
+                )));
+            }
+            match idx_ty {
+                CategoricalIndexType::UInt32 => build_cat32(idx, &dict, mask),
+                #[cfg(feature = "default_categorical_8")]
+                CategoricalIndexType::UInt8 => build_cat8(idx, &dict, mask),
+                #[cfg(feature = "extended_categorical")]
+                CategoricalIndexType::UInt16 => build_cat16(idx, &dict, mask),
+                #[cfg(feature = "extended_categorical")]
+                CategoricalIndexType::UInt64 => {
+                    build_cat64(idx.iter().map(|&v| v as u64).collect(), &dict, mask)
+                }
+            }
+        }
+
+        // temporal. Values arrive in the unit and width of the column's
+        // Parquet annotation, which `temporal_unit_scale` relates to the
+        // Arrow type. Date32 and Time32 hold 32-bit values and every other
+        // temporal type 64-bit values.
         #[cfg(feature = "datetime")]
-        ArrowType::DateTime(dt @ (Dt::Date32 | Dt::Time32(_))) => Array::TemporalArray(
-            TemporalArray::Datetime32(Arc::new(DatetimeArray {
-                data: decode_datetime32_plain(buf)?.into(),
-                null_mask: mask,
-                dtype: dt.clone(),
-            })),
-        ),
-        #[cfg(feature = "datetime")]
-        ArrowType::DateTime(dt @ (Dt::Timestamp(_, _) | Dt::Time64(_))) => {
-            Array::TemporalArray(TemporalArray::Datetime64(Arc::new(DatetimeArray {
-                data: decode_datetime64_plain(buf)?.into(),
-                null_mask: mask,
-                dtype: dt.clone(),
-            })))
+        ArrowType::DateTime(dt) => {
+            let (mul, div) = temporal_unit_scale(ty);
+            let narrow = matches!(dt, Dt::Date32 | Dt::Time32(_));
+            match (physical, narrow) {
+                (ParquetPhysicalType::Int32, true) if (mul, div) == (1, 1) => {
+                    Array::TemporalArray(TemporalArray::Datetime32(Arc::new(DatetimeArray {
+                        data: decode_datetime32_plain(buf)?.into(),
+                        null_mask: mask,
+                        dtype: dt.clone(),
+                    })))
+                }
+                (ParquetPhysicalType::Int64, false) if (mul, div) == (1, 1) => {
+                    Array::TemporalArray(TemporalArray::Datetime64(Arc::new(DatetimeArray {
+                        data: decode_datetime64_plain(buf)?.into(),
+                        null_mask: mask,
+                        dtype: dt.clone(),
+                    })))
+                }
+                // The stored unit or width differs from the Arrow type, so
+                // the write-side scaling is reversed and the width changed.
+                _ => {
+                    let stored: Vec64<i64> = match physical {
+                        ParquetPhysicalType::Int32 => decode_datetime32_plain(buf)?
+                            .iter()
+                            .map(|&v| v as i64)
+                            .collect(),
+                        ParquetPhysicalType::Int64 => decode_datetime64_plain(buf)?,
+                        other => {
+                            return Err(IoError::UnsupportedType(format!(
+                                "{dt:?} stored as {other:?}"
+                            )));
+                        }
+                    };
+                    let values = stored.iter().map(|&v| v * div / mul);
+                    if narrow {
+                        let data = values
+                            .map(|v| {
+                                i32::try_from(v).map_err(|_| {
+                                    IoError::Format(format!(
+                                        "{dt:?} value {v} does not fit 32 bits"
+                                    ))
+                                })
+                            })
+                            .collect::<Result<Vec64<i32>, IoError>>()?;
+                        Array::TemporalArray(TemporalArray::Datetime32(Arc::new(DatetimeArray {
+                            data: data.into(),
+                            null_mask: mask,
+                            dtype: dt.clone(),
+                        })))
+                    } else {
+                        Array::TemporalArray(TemporalArray::Datetime64(Arc::new(DatetimeArray {
+                            data: values.collect::<Vec64<i64>>().into(),
+                            null_mask: mask,
+                            dtype: dt.clone(),
+                        })))
+                    }
+                }
+            }
         }
 
         // decimals
@@ -770,7 +975,21 @@ fn build_cat8(idx: Vec64<u32>, dict_raw: &[Vec<u8>], mask: Option<Bitmask>) -> A
     ))))
 }
 
-#[cfg(all(feature = "extended_categorical", feature = "large_string"))]
+#[cfg(feature = "extended_categorical")]
+fn build_cat16(idx: Vec64<u32>, dict_raw: &[Vec<u8>], mask: Option<Bitmask>) -> Array {
+    let dict = dict_raw
+        .iter()
+        .map(|b| String::from_utf8(b.clone()).unwrap())
+        .collect::<Vec64<_>>();
+    let idx16: Vec64<u16> = idx.iter().map(|&v| v as u16).collect();
+    Array::TextArray(TextArray::Categorical16(Arc::new(CategoricalArray::new(
+        idx16,
+        dict,
+        mask,
+    ))))
+}
+
+#[cfg(feature = "extended_categorical")]
 fn build_cat64(idx: Vec64<u64>, dict_raw: &[Vec<u8>], mask: Option<Bitmask>) -> Array {
     let dict = dict_raw
         .iter()
@@ -1016,9 +1235,9 @@ fn parse_schema_element<R: Read>(r: &mut R) -> Result<SchemaElement, IoError> {
 
 /// Parse the `LogicalType` union of a schema element.
 ///
-/// The union holds one struct field whose id names the annotation: STRING
-/// 1, DECIMAL 5, DATE 6, TIME 7, TIMESTAMP 8, INTEGER 10. TIME and
-/// TIMESTAMP carry `isAdjustedToUTC` and a `TimeUnit` union of MILLIS 1,
+/// The union holds one struct field, and the field id selects the
+/// annotation: STRING 1, DECIMAL 5, DATE 6, TIME 7, TIMESTAMP 8, INTEGER 10,
+/// UNKNOWN 11. TIME and TIMESTAMP carry `isAdjustedToUTC` and a `TimeUnit` union of MILLIS 1,
 /// MICROS 2 and NANOS 3. Annotations outside the supported set, such as
 /// MAP, LIST, JSON and UUID, return `None` and the column falls back to
 /// its converted type.
@@ -1100,6 +1319,10 @@ fn parse_logical_type<R: Read>(r: &mut R) -> Result<Option<ParquetLogicalType>, 
                     (8, 3) => Some(ParquetLogicalType::TimestampNanos { utc }),
                     _ => None,
                 }
+            }
+            11 => {
+                thrift_skip_value(r, TC_STRUCT)?;
+                Some(ParquetLogicalType::Unknown)
             }
             10 => {
                 let mut inner = 0i16;

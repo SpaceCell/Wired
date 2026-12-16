@@ -339,12 +339,25 @@ mod pyarrow_parquet_tests {
     /// ```text
     /// python -c "import polars as pl; pl.DataFrame({'zeros': pl.Series([0, 0, 0, 0, 0], dtype=pl.Int32), 'label': ['a', 'a', 'a', 'a', 'a'], 'sparse': pl.Series([7, None, 7, None, 7], dtype=pl.Int64)}).write_parquet('pyarrow-roundtrip/polars_single_entry_dictionary.parquet', compression='uncompressed')"
     /// ```
+    ///
+    /// Polars records its strings as `large_string` in the `ARROW:schema`
+    /// metadata, so the string column reads back as `LargeString` when the
+    /// `large_string` feature is enabled, as it does in pyarrow.
     #[test]
     fn reads_polars_single_entry_dictionary_columns() {
         let table =
             load_parquet_table(open("polars_single_entry_dictionary.parquet")).expect("read");
         assert_eq!(table.n_rows, 5);
         assert_eq!(int32_values(&table, "zeros"), [Some(0); 5]);
+        #[cfg(feature = "large_string")]
+        {
+            assert_eq!(column_dtype(&table, "label"), ArrowType::LargeString);
+            assert_eq!(
+                (0..5).map(|i| column(&table, "label").get_str(i)).collect::<Vec<_>>(),
+                [Some("a"); 5]
+            );
+        }
+        #[cfg(not(feature = "large_string"))]
         assert_eq!(string_values(&table, "label"), [(); 5].map(|_| Some("a".to_owned())));
         assert_eq!(
             int64_values(&table, "sparse"),
