@@ -148,8 +148,8 @@ fn sync_stream_reader_shares_dictionaries() {
             IPCMessageProtocol::Stream,
             None,
         );
-        writer.write_table(first).unwrap();
-        writer.write_table(second).unwrap();
+        writer.write_table(first, None).unwrap();
+        writer.write_table(second, None).unwrap();
         writer.finish().unwrap();
     }
 

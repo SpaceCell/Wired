@@ -142,8 +142,8 @@ mod tcp {
                 TcpTableWriter::accept_tls(&listener, server_config, table_schema(), None)
                     .await
                     .unwrap();
-            writer.write_table(make_table(3)).await.unwrap();
-            writer.write_table(make_table(5)).await.unwrap();
+            writer.write_table(make_table(3), None).await.unwrap();
+            writer.write_table(make_table(5), None).await.unwrap();
             writer.finish().await.unwrap();
         });
 
@@ -179,7 +179,7 @@ mod tcp {
         )
         .await
         .unwrap();
-        writer.write_table(make_table(4)).await.unwrap();
+        writer.write_table(make_table(4), None).await.unwrap();
         writer.finish().await.unwrap();
         server.await.unwrap();
     }
@@ -238,7 +238,7 @@ mod tcp {
 
         let mut writer = TcpTableWriter::connect(addr, table_schema(), None).await.unwrap();
         // The plaintext writes may fail once the listener closes the connection.
-        let _ = writer.write_table(make_table(2)).await;
+        let _ = writer.write_table(make_table(2), None).await;
         let _ = writer.finish().await;
         assert!(server.await.unwrap().is_err());
     }
@@ -340,7 +340,7 @@ mod websocket {
                 .await
                 .unwrap();
         use lightstream::traits::transport_writer::IPCTransportWriter;
-        writer.write_table(make_table(6)).await.unwrap();
+        writer.write_table(make_table(6), None).await.unwrap();
         writer.finish().await.unwrap();
         server.await.unwrap();
     }
@@ -368,8 +368,8 @@ mod sync_websocket {
             let mut writer =
                 SyncWebSocketTableWriter::accept_tls(&listener, server_config, table_schema(), None)
                     .unwrap();
-            writer.write_table(make_table(3)).unwrap();
-            writer.write_table(make_table(7)).unwrap();
+            writer.write_table(make_table(3), None).unwrap();
+            writer.write_table(make_table(7), None).unwrap();
             writer.finish().unwrap();
         });
 
@@ -397,8 +397,8 @@ mod sync_websocket {
         let mut writer =
             SyncWebSocketTableWriter::connect_tls(&url, ca.client_config(&[]), table_schema(), None)
                 .unwrap();
-        writer.write_table(make_table(4)).unwrap();
-        writer.write_table(make_table(2)).unwrap();
+        writer.write_table(make_table(4), None).unwrap();
+        writer.write_table(make_table(2), None).unwrap();
         writer.finish().unwrap();
         server.join().unwrap();
     }
@@ -422,9 +422,9 @@ mod sync_websocket {
         let mut writer =
             SyncWebSocketTableWriter::connect_tls(&url, ca.client_config(&[]), table_schema(), None)
                 .unwrap();
-        writer.write_table(make_table(200_000)).unwrap();
-        writer.write_table(make_table(1)).unwrap();
-        writer.write_table(make_table(150_000)).unwrap();
+        writer.write_table(make_table(200_000), None).unwrap();
+        writer.write_table(make_table(1), None).unwrap();
+        writer.write_table(make_table(150_000), None).unwrap();
         writer.finish().unwrap();
         server.join().unwrap();
     }
@@ -512,7 +512,7 @@ mod sync_websocket {
             let mut writer =
                 SyncWebSocketTableWriter::accept_tls(&listener, server_config, table_schema(), None)
                     .unwrap();
-            writer.write_table(make_table(9)).unwrap();
+            writer.write_table(make_table(9), None).unwrap();
             writer.finish().unwrap();
         });
 

@@ -168,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Tables round-robin across the streams in open order.
     for i in 0..TABLES {
-        writer.write_table(make_table(&format!("batch_{i}"), 5)).await?;
+        writer.write_table(make_table(&format!("batch_{i}"), 5), None).await?;
     }
     writer.finish().await?;
 

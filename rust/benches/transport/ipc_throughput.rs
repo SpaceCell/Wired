@@ -106,7 +106,7 @@ fn bench_ipc_throughput(c: &mut Criterion) {
                     );
 
                     for _ in 0..n {
-                        writer.write_table((*write_table).clone()).await.unwrap();
+                        writer.write_table((*write_table).clone(), None).await.unwrap();
                     }
                     writer.finish().await.unwrap();
                 });
@@ -162,7 +162,7 @@ fn bench_ipc_throughput(c: &mut Criterion) {
                     );
 
                     for _ in 0..n {
-                        writer.write_table((*write_table).clone()).await.unwrap();
+                        writer.write_table((*write_table).clone(), None).await.unwrap();
                     }
                     writer.finish().await.unwrap();
                 });
@@ -216,7 +216,7 @@ fn bench_ipc_throughput(c: &mut Criterion) {
                         vec!["red".to_string(), "green".to_string(), "blue".to_string()],
                     );
                     for _ in 0..n {
-                        writer.write_table((*write_table).clone()).await.unwrap();
+                        writer.write_table((*write_table).clone(), None).await.unwrap();
                     }
                     writer.finish().await.unwrap();
                 });
@@ -303,7 +303,7 @@ fn bench_ipc_throughput(c: &mut Criterion) {
                         vec!["red".to_string(), "green".to_string(), "blue".to_string()],
                     );
                     for _ in 0..n {
-                        writer.write_table((*write_table).clone()).await.unwrap();
+                        writer.write_table((*write_table).clone(), None).await.unwrap();
                     }
                     writer.finish().await.unwrap();
                     // Hold the connection until the reader closes it, since
@@ -377,7 +377,7 @@ fn bench_ipc_throughput(c: &mut Criterion) {
                         vec!["red".to_string(), "green".to_string(), "blue".to_string()],
                     );
                     for _ in 0..n {
-                        writer.write_table((*write_table).clone()).await.unwrap();
+                        writer.write_table((*write_table).clone(), None).await.unwrap();
                     }
                     writer.finish().await.unwrap();
                     // Hold the session until the reader closes it, since
@@ -440,7 +440,7 @@ fn bench_ipc_throughput(c: &mut Criterion) {
                     );
 
                     for _ in 0..n {
-                        writer.write_table((*write_table).clone()).await.unwrap();
+                        writer.write_table((*write_table).clone(), None).await.unwrap();
                     }
                     writer.finish().await.unwrap();
                 });
@@ -497,7 +497,7 @@ fn bench_ipc_throughput(c: &mut Criterion) {
                     );
 
                     for _ in 0..n {
-                        writer.write_table((*write_table).clone()).await.unwrap();
+                        writer.write_table((*write_table).clone(), None).await.unwrap();
                     }
                     writer.finish().await.unwrap();
                 });

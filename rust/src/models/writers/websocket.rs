@@ -160,10 +160,12 @@ impl IPCTransportWriter for WebSocketTableWriter {
         self.sink.codec.register_dictionary(dict_id, values);
     }
 
-    async fn write_table(&mut self, table: impl Into<TableV> + Send) -> io::Result<()> {
-        SinkExt::send(&mut self.sink, table.into()).await?;
-        SinkExt::flush(&mut self.sink).await?;
-        Ok(())
+    async fn write_table(
+        &mut self,
+        table: impl Into<TableV> + Send,
+        metadata: Option<&[(String, String)]>,
+    ) -> io::Result<()> {
+        self.sink.write_frame(table.into(), metadata).await
     }
 
     async fn write_all_tables(

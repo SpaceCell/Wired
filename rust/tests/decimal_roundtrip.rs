@@ -444,8 +444,8 @@ fn decimal_multi_batch_roundtrip() {
         IPCMessageProtocol::File,
         None,
     );
-    writer.write_table(t1).unwrap();
-    writer.write_table(t2).unwrap();
+    writer.write_table(t1, None).unwrap();
+    writer.write_table(t2, None).unwrap();
     writer.finish().unwrap();
 
     let reader = FileTableReader::open(&path).unwrap();

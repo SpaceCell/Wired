@@ -122,10 +122,16 @@ where
     /// Write a single table as a record batch frame, emitting the schema and
     /// any required dictionaries as needed.
     ///
-    /// The parameter accepts an owned `Table` as well as a `TableV` window
-    /// over one, so a caller holding a whole table passes it as it stands.
-    /// Either conversion shares the source buffers, so no column data moves.
-    pub fn write(&mut self, table: impl Into<TableV>) -> io::Result<()> {
+    /// Accepts a `Table` or `TableV`. Converting to a view shares the source
+    /// buffers without copying column data.
+    ///
+    /// Pass `Some(pairs)` to attach custom metadata to the Arrow IPC record
+    /// batch message. Pass `None` to omit custom metadata.
+    pub fn write(
+        &mut self,
+        table: impl Into<TableV>,
+        metadata: Option<&[(String, String)]>,
+    ) -> io::Result<()> {
         let view = table.into();
         if self.encoder.state == WriterState::Closed {
             return Err(io::Error::other(
@@ -157,7 +163,7 @@ where
         }
 
         // Encode and emit the record batch
-        let (meta, body) = self.encoder.encode_record_batch(&view)?;
+        let (meta, body) = self.encoder.encode_record_batch(&view, metadata)?;
         self.emit_frame(meta, body, fbm::MessageHeader::RecordBatch);
         Ok(())
     }
@@ -310,7 +316,7 @@ where
                 writer.register_dictionary(col_idx as i64, values);
             }
         }
-        writer.write(table.clone())?;
+        writer.write(table.clone(), None)?;
     }
     writer.finish()?;
 
@@ -346,7 +352,7 @@ where
             writer.register_dictionary(col_idx as i64, values);
         }
     }
-    writer.write(table.clone())?;
+    writer.write(table.clone(), None)?;
     writer.finish()?;
 
     while let Some(frame) = writer.next_frame() {
@@ -401,7 +407,7 @@ mod tests {
                 writer.register_dictionary(col_idx as i64, values);
             }
         }
-        writer.write(table.clone()).unwrap();
+        writer.write(table.clone(), None).unwrap();
         writer.finish().unwrap();
 
         let frames = writer.drain_all_frames();
@@ -431,8 +437,8 @@ mod tests {
                 writer.register_dictionary(col_idx as i64, values);
             }
         }
-        writer.write(table1.clone()).unwrap();
-        writer.write(table2.clone()).unwrap();
+        writer.write(table1.clone(), None).unwrap();
+        writer.write(table2.clone(), None).unwrap();
         writer.finish().unwrap();
 
         let frames = writer.drain_all_frames();
@@ -461,7 +467,7 @@ mod tests {
         let mut bad_table = test_table();
         bad_table.cols.pop(); // Now schema and columns mismatch
         let mut writer = TableStreamWriter::<Vec64<u8>>::new(schema, IPCMessageProtocol::Stream, None);
-        let err = writer.write(bad_table.clone()).unwrap_err();
+        let err = writer.write(bad_table.clone(), None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -496,7 +502,7 @@ mod tests {
                 writer.register_dictionary(col_idx as i64, values);
             }
         }
-        writer.write(table.clone()).unwrap();
+        writer.write(table.clone(), None).unwrap();
         writer.finish().unwrap();
 
         let mut pin_writer = Box::pin(writer);

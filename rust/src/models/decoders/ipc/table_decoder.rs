@@ -373,9 +373,7 @@ impl<B: StreamBuffer + Unpin> TableDecoder<B> {
                                 fb::MessageHeader::RecordBatch => {
                                     // Record batch - read body into a dedicated
                                     // Vec64 for zero-copy SharedBuffer decode.
-                                    // Carry the message's first custom_metadata
-                                    // pair coupled with the table. No key is
-                                    // interpreted here.
+                                    // Collect all metadata pairs with a key and value.
                                     let custom_metadata = af_msg.custom_metadata().map(|kvs| {
                                         kvs.iter()
                                             .filter_map(|kv| match (kv.key(), kv.value()) {
@@ -430,8 +428,7 @@ impl<B: StreamBuffer + Unpin> TableDecoder<B> {
                             let meta_bytes = this.buf[message_range].to_vec();
                             this.drain_consumed(header_consumed);
 
-                            // Carry the message's first custom_metadata pair
-                            // coupled with the table. No key is interpreted here.
+                            // Collect all metadata pairs with a key and value.
                             let kvs = flatbuffers::root::<fb::Message>(&meta_bytes)
                                 .ok()
                                 .and_then(|m| m.custom_metadata());

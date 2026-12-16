@@ -152,7 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     for _ in 0..args.batches {
         let table_ref = Table::clone(&table);
-        writer.write_table(table_ref).await?;
+        writer.write_table(table_ref, None).await?;
     }
     writer.finish().await?;
     let elapsed = start.elapsed();

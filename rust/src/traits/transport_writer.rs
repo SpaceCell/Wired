@@ -29,9 +29,14 @@ pub trait IPCTransportWriter {
     fn register_dictionary(&mut self, dict_id: i64, values: Vec<String>);
 
     /// Write a single table and flush.
+    ///
+    /// Pass `Some(pairs)` to attach custom metadata to the Arrow IPC record
+    /// batch message. Pass `None` to omit custom metadata.
+    /// CSV and NDJSON writers ignore this argument.
     fn write_table(
         &mut self,
         table: impl Into<TableV> + Send,
+        metadata: Option<&[(String, String)]>,
     ) -> impl Future<Output = io::Result<()>> + Send;
 
     /// Write all tables and close.

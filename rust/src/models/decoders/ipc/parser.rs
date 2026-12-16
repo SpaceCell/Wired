@@ -1880,10 +1880,11 @@ pub fn convert_flatbuffers_to_arrow_field(fb_field: &fb::Field) -> io::Result<Fi
     })
 }
 
-/// Extracts user-defined key-value metadata from a FlatBuffers Arrow Field.
+/// Extracts user-defined key-value metadata from a FlatBuffers Arrow Field
+/// or Message.
 ///
 /// Converts FlatBuffers custom metadata into a key-value [`BTreeMap`].
-fn extract_metadata<'a>(
+pub(crate) fn extract_metadata<'a>(
     meta_vec: Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<fb::KeyValue<'a>>>>,
 ) -> std::collections::BTreeMap<String, String> {
     let mut map = std::collections::BTreeMap::new();

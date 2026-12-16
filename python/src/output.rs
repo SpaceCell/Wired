@@ -235,7 +235,7 @@ impl ArrowIO {
                         writer
                             .as_mut()
                             .expect("built above")
-                            .write_table(table.clone())
+                            .write_table(table.clone(), None)
                             .await
                     }
                     ArrowIO::TcpParallel {
@@ -262,7 +262,7 @@ impl ArrowIO {
                         writer
                             .as_mut()
                             .expect("connected above")
-                            .write_table(table.clone())
+                            .write_table(table.clone(), None)
                             .await
                     }
                     ArrowIO::Ws {
@@ -296,7 +296,7 @@ impl ArrowIO {
                         writer
                             .as_mut()
                             .expect("built above")
-                            .write_table(table.clone())
+                            .write_table(table.clone(), None)
                             .await
                     }
                     ArrowIO::Wss {
@@ -331,7 +331,7 @@ impl ArrowIO {
                         writer
                             .as_mut()
                             .expect("built above")
-                            .write_table(table.clone())
+                            .write_table(table.clone(), None)
                             .await
                     }
                     ArrowIO::Http {
@@ -361,7 +361,7 @@ impl ArrowIO {
                         writer
                             .as_mut()
                             .expect("built above")
-                            .write_table(table.clone())
+                            .write_table(table.clone(), None)
                             .await
                     }
                     ArrowIO::Https {
@@ -396,7 +396,7 @@ impl ArrowIO {
                         writer
                             .as_mut()
                             .expect("built above")
-                            .write_table(table.clone())
+                            .write_table(table.clone(), None)
                             .await
                     }
                     #[cfg(unix)]
@@ -420,7 +420,7 @@ impl ArrowIO {
                         writer
                             .as_mut()
                             .expect("built above")
-                            .write_table(table.clone())
+                            .write_table(table.clone(), None)
                             .await
                     }
                     ArrowIO::Quic {
@@ -451,7 +451,7 @@ impl ArrowIO {
                         writer
                             .as_mut()
                             .expect("built above")
-                            .write_table(table.clone())
+                            .write_table(table.clone(), None)
                             .await
                     }
                     ArrowIO::Wt {
@@ -480,7 +480,7 @@ impl ArrowIO {
                         writer
                             .as_mut()
                             .expect("built above")
-                            .write_table(table.clone())
+                            .write_table(table.clone(), None)
                             .await
                     }
                     ArrowIO::Stdio {
@@ -500,7 +500,7 @@ impl ArrowIO {
                         writer
                             .as_mut()
                             .expect("initialised above")
-                            .write_table(table.clone())
+                            .write_table(table.clone(), None)
                             .await
                     }
                 }
@@ -685,7 +685,7 @@ impl FileIO {
                 Ok(writer
                     .as_mut()
                     .expect("writer initialised above")
-                    .write_table(table.clone())?)
+                    .write_table(table.clone(), None)?)
             }
             FileIO::Parquet { batches, .. }
             | FileIO::Csv { batches, .. }

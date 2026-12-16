@@ -147,7 +147,7 @@ async fn child(role: &str) -> io::Result<()> {
                 StdoutTableWriter::ndjson(fields, JsonEncodeOptions::default())
             };
             for t in tables {
-                writer.write_table(t).await?;
+                writer.write_table(t, None).await?;
             }
             writer.finish().await?;
         }

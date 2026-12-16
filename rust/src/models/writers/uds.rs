@@ -96,10 +96,12 @@ impl IPCTransportWriter for UdsTableWriter {
     }
 
     /// Write a single table and flush.
-    async fn write_table(&mut self, table: impl Into<TableV> + Send) -> io::Result<()> {
-        SinkExt::send(&mut self.sink, table.into()).await?;
-        SinkExt::flush(&mut self.sink).await?;
-        Ok(())
+    async fn write_table(
+        &mut self,
+        table: impl Into<TableV> + Send,
+        metadata: Option<&[(String, String)]>,
+    ) -> io::Result<()> {
+        self.sink.write_frame(table.into(), metadata).await
     }
 
     /// Write all tables and close.

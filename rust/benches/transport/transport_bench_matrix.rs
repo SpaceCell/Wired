@@ -278,7 +278,7 @@ fn bench_tcp(
                         writer.register_dictionary(id, values);
                     }
                     for _ in 0..n {
-                        writer.write_table((*write_table).clone()).await.unwrap();
+                        writer.write_table((*write_table).clone(), None).await.unwrap();
                     }
                     writer.finish().await.unwrap();
                 });
@@ -351,7 +351,7 @@ fn bench_uds(
                         writer.register_dictionary(id, values);
                     }
                     for _ in 0..n {
-                        writer.write_table((*write_table).clone()).await.unwrap();
+                        writer.write_table((*write_table).clone(), None).await.unwrap();
                     }
                     writer.finish().await.unwrap();
                 });
@@ -414,7 +414,7 @@ fn bench_uds_sync(
                     writer.register_dictionary(id, values);
                 }
                 for _ in 0..n {
-                    writer.write_table((*write_table).clone()).unwrap();
+                    writer.write_table((*write_table).clone(), None).unwrap();
                 }
                 writer.finish().unwrap();
             });
@@ -479,7 +479,7 @@ fn bench_websocket(
                         writer.register_dictionary(id, values);
                     }
                     for _ in 0..n {
-                        writer.write_table((*write_table).clone()).await.unwrap();
+                        writer.write_table((*write_table).clone(), None).await.unwrap();
                     }
                     writer.finish().await.unwrap();
                 });
@@ -550,7 +550,7 @@ fn bench_websocket_sync(
                     writer.register_dictionary(id, values);
                 }
                 for _ in 0..n {
-                    writer.write_table((*write_table).clone()).unwrap();
+                    writer.write_table((*write_table).clone(), None).unwrap();
                 }
                 writer.finish().unwrap();
             });
@@ -698,7 +698,7 @@ fn bench_quic(
                         writer.register_dictionary(id, values);
                     }
                     for _ in 0..n {
-                        writer.write_table((*write_table).clone()).await.unwrap();
+                        writer.write_table((*write_table).clone(), None).await.unwrap();
                     }
                     writer.finish().await.unwrap();
                     // Keep the connection open until the reader drains every
@@ -794,7 +794,7 @@ fn bench_webtransport(
                         writer.register_dictionary(id, values);
                     }
                     for _ in 0..n {
-                        writer.write_table((*write_table).clone()).await.unwrap();
+                        writer.write_table((*write_table).clone(), None).await.unwrap();
                     }
                     writer.finish().await.unwrap();
                     // Keep the connection open until the reader drains every
@@ -981,7 +981,7 @@ fn bench_tcp_tls(
                     writer.register_dictionary(id, values);
                 }
                 for _ in 0..n {
-                    writer.write_table((*table).clone()).await.unwrap();
+                    writer.write_table((*table).clone(), None).await.unwrap();
                 }
                 writer.finish().await.unwrap();
 
@@ -1086,7 +1086,7 @@ fn bench_websocket_tls(
                     writer.register_dictionary(id, values);
                 }
                 for _ in 0..n {
-                    writer.write_table((*table).clone()).await.unwrap();
+                    writer.write_table((*table).clone(), None).await.unwrap();
                 }
                 writer.finish().await.unwrap();
 
@@ -1172,7 +1172,7 @@ fn bench_http2(
 
                 let start = std::time::Instant::now();
                 for _ in 0..n {
-                    writer.write_table((*write_table).clone()).await.unwrap();
+                    writer.write_table((*write_table).clone(), None).await.unwrap();
                 }
                 writer.finish().await.unwrap();
                 let received = server.await.unwrap();

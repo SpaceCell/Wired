@@ -148,13 +148,17 @@ impl IPCTransportWriter for StdoutTableWriter {
     }
 
     /// Write a single table and flush.
-    async fn write_table(&mut self, table: impl Into<TableV> + Send) -> io::Result<()> {
+    ///
+    /// For Arrow IPC output, `metadata` supplies custom metadata for the
+    /// record batch message. CSV and NDJSON output ignore this argument.
+    async fn write_table(
+        &mut self,
+        table: impl Into<TableV> + Send,
+        metadata: Option<&[(String, String)]>,
+    ) -> io::Result<()> {
         let table = table.into();
         match &mut self.output {
-            Output::Ipc(sink) => {
-                SinkExt::send(sink, table).await?;
-                SinkExt::flush(sink).await?;
-            }
+            Output::Ipc(sink) => sink.write_frame(table, metadata).await?,
             #[cfg(feature = "csv")]
             Output::Csv { options, stdout, .. } => {
                 let mut writer = CsvWriter::with_options(Vec::new(), options.clone());
@@ -189,7 +193,7 @@ impl IPCTransportWriter for StdoutTableWriter {
             return Ok(());
         }
         for table in tables {
-            self.write_table(table).await?;
+            self.write_table(table, None).await?;
         }
         self.finish().await
     }

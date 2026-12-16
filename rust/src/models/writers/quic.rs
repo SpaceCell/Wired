@@ -52,18 +52,6 @@ impl QuicTableWriter {
         let sink = TableSink64::new(send, schema, IPCMessageProtocol::Stream, compression)?;
         Ok(Self { sink })
     }
-
-    /// Write a single table with Arrow custom_metadata key/value pairs
-    /// attached to its record batch message, then flush.
-    pub async fn write_table_with_metadata(
-        &mut self,
-        table: impl Into<TableV> + Send,
-        metadata: Vec<(String, String)>,
-    ) -> io::Result<()> {
-        self.sink.encode_frame(table.into(), Some(metadata.as_slice()))?;
-        SinkExt::flush(&mut self.sink).await?;
-        Ok(())
-    }
 }
 
 impl IPCTransportWriter for QuicTableWriter {
@@ -78,10 +66,12 @@ impl IPCTransportWriter for QuicTableWriter {
     }
 
     /// Write a single table and flush.
-    async fn write_table(&mut self, table: impl Into<TableV> + Send) -> io::Result<()> {
-        SinkExt::send(&mut self.sink, table.into()).await?;
-        SinkExt::flush(&mut self.sink).await?;
-        Ok(())
+    async fn write_table(
+        &mut self,
+        table: impl Into<TableV> + Send,
+        metadata: Option<&[(String, String)]>,
+    ) -> io::Result<()> {
+        self.sink.write_frame(table.into(), metadata).await
     }
 
     /// Write all tables and close.

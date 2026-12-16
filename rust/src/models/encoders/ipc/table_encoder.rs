@@ -119,11 +119,16 @@ impl<B: StreamBuffer> TableEncoder<B> {
             .collect()
     }
 
-    /// Serialise a table view as an Arrow IPC record batch, returning (metadata, body) buffers.
+    /// Encode a table view as an Arrow IPC record batch and return the
+    /// message metadata and body buffers.
     ///
-    /// Uses `compute_body_layout` to collect column data as zero-copy slices,
-    /// then writes them into a single body buffer.
-    pub fn encode_record_batch(&mut self, view: &TableV) -> io::Result<(Vec<u8>, B)> {
+    /// Column slices are copied into a single body buffer. The message
+    /// includes custom key-value pairs when `custom_metadata` is `Some`.
+    pub fn encode_record_batch(
+        &mut self,
+        view: &TableV,
+        custom_metadata: Option<&[(String, String)]>,
+    ) -> io::Result<(Vec<u8>, B)> {
         use crate::models::encoders::ipc::record_batch::compute_body_layout;
 
         let layout = compute_body_layout::<B>(view)?;
@@ -181,7 +186,7 @@ impl<B: StreamBuffer> TableEncoder<B> {
             &fb_buffers,
             body_size,
             fb_compression,
-            None,
+            custom_metadata,
         )?;
         Ok((meta, body))
     }
@@ -343,7 +348,7 @@ mod tests {
             4,
         );
 
-        writer.write(tbl.clone()).unwrap();
+        writer.write(tbl.clone(), None).unwrap();
         writer.finish().unwrap();
 
         let mut file = StdFile::create(&path).unwrap();
@@ -591,7 +596,7 @@ mod tests {
             4,
         );
 
-        writer.write(tbl.clone()).unwrap();
+        writer.write(tbl.clone(), None).unwrap();
         writer.finish().unwrap();
 
         let mut file = StdFile::create(&path).unwrap();
@@ -654,7 +659,7 @@ mod tests {
             4,
         );
 
-        writer.write(tbl.clone()).unwrap();
+        writer.write(tbl.clone(), None).unwrap();
         writer.finish().unwrap();
 
         // Write to temp file

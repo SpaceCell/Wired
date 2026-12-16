@@ -190,7 +190,7 @@ fn write_tables(
             };
             writer.register_dictionary(DICT_ID, dictionary_values());
             for table in tables {
-                writer.write_table(table).await.unwrap();
+                writer.write_table(table, None).await.unwrap();
             }
             writer.finish().await.unwrap();
         }),
@@ -371,8 +371,8 @@ fn sync_reader_iterates_batches_and_reports_schema() {
     let write_table = table.clone();
     let writer_thread = thread::spawn(move || {
         let mut writer = SyncUdsTableWriter::accept(&listener, schema, None).unwrap();
-        writer.write_table(write_table.clone()).unwrap();
-        writer.write_table(write_table).unwrap();
+        writer.write_table(write_table.clone(), None).unwrap();
+        writer.write_table(write_table, None).unwrap();
         writer.finish().unwrap();
     });
 
@@ -397,8 +397,8 @@ fn async_reader_stream_receives_sync_writer_batches() {
     let write_table = table.clone();
     let writer_thread = thread::spawn(move || {
         let mut writer = SyncUdsTableWriter::accept(&listener, schema, None).unwrap();
-        writer.write_table(write_table.clone()).unwrap();
-        writer.write_table(write_table).unwrap();
+        writer.write_table(write_table.clone(), None).unwrap();
+        writer.write_table(write_table, None).unwrap();
         writer.finish().unwrap();
     });
 

@@ -92,8 +92,15 @@ impl SyncUdsTableWriter {
     }
 
     /// Write a single table and send its frames to the socket.
-    pub fn write_table(&mut self, table: impl Into<TableV>) -> io::Result<()> {
-        self.sink.write_table(table)
+    ///
+    /// Pass `Some(pairs)` to attach custom metadata to the Arrow IPC record
+    /// batch message. Pass `None` to omit custom metadata.
+    pub fn write_table(
+        &mut self,
+        table: impl Into<TableV>,
+        metadata: Option<&[(String, String)]>,
+    ) -> io::Result<()> {
+        self.sink.write_table(table, metadata)
     }
 
     /// Write all tables and close.
@@ -102,7 +109,7 @@ impl SyncUdsTableWriter {
         I: IntoIterator<Item = Table>,
     {
         for table in tables {
-            self.sink.write_table(table)?;
+            self.sink.write_table(table, None)?;
         }
         self.finish()
     }

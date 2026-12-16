@@ -70,8 +70,8 @@ mod tcp {
             let mut writer = TcpTableWriter::accept(&listener, table_schema(), None)
                 .await
                 .unwrap();
-            writer.write_table(make_table("a", 3)).await.unwrap();
-            writer.write_table(make_table("b", 5)).await.unwrap();
+            writer.write_table(make_table("a", 3), None).await.unwrap();
+            writer.write_table(make_table("b", 5), None).await.unwrap();
             writer.finish().await.unwrap();
         });
 
@@ -95,7 +95,7 @@ mod tcp {
         let mut writer = TcpTableWriter::connect(addr, table_schema(), None)
             .await
             .unwrap();
-        writer.write_table(make_table("a", 4)).await.unwrap();
+        writer.write_table(make_table("a", 4), None).await.unwrap();
         writer.finish().await.unwrap();
         server.await.unwrap();
     }
@@ -110,7 +110,7 @@ mod tcp {
                 let mut writer = TcpTableWriter::accept(&listener, table_schema(), None)
                     .await
                     .unwrap();
-                writer.write_table(make_table("t", rows)).await.unwrap();
+                writer.write_table(make_table("t", rows), None).await.unwrap();
                 writer.finish().await.unwrap();
             }
         });
@@ -144,8 +144,8 @@ mod uds {
             let mut writer = UdsTableWriter::accept(&listener, table_schema(), None)
                 .await
                 .unwrap();
-            writer.write_table(make_table("a", 3)).await.unwrap();
-            writer.write_table(make_table("b", 5)).await.unwrap();
+            writer.write_table(make_table("a", 3), None).await.unwrap();
+            writer.write_table(make_table("b", 5), None).await.unwrap();
             writer.finish().await.unwrap();
         });
 
@@ -170,7 +170,7 @@ mod uds {
         let mut writer = UdsTableWriter::connect(&path, table_schema(), None)
             .await
             .unwrap();
-        writer.write_table(make_table("a", 4)).await.unwrap();
+        writer.write_table(make_table("a", 4), None).await.unwrap();
         writer.finish().await.unwrap();
         server.await.unwrap();
     }
@@ -195,8 +195,8 @@ mod ws {
             let mut writer = WebSocketTableWriter::accept(&listener, table_schema(), None)
                 .await
                 .unwrap();
-            writer.write_table(make_table("a", 3)).await.unwrap();
-            writer.write_table(make_table("b", 5)).await.unwrap();
+            writer.write_table(make_table("a", 3), None).await.unwrap();
+            writer.write_table(make_table("b", 5), None).await.unwrap();
             writer.finish().await.unwrap();
         });
 
@@ -223,7 +223,7 @@ mod ws {
             WebSocketTableWriter::connect(&format!("ws://{addr}"), table_schema(), None)
                 .await
                 .unwrap();
-        writer.write_table(make_table("a", 4)).await.unwrap();
+        writer.write_table(make_table("a", 4), None).await.unwrap();
         writer.finish().await.unwrap();
         server.await.unwrap();
     }
@@ -239,7 +239,7 @@ mod ws {
             let mut writer =
                 WebSocketTableWriter::from_halves(read_half, write_half, table_schema(), None)
                     .unwrap();
-            writer.write_table(make_table("a", 3)).await.unwrap();
+            writer.write_table(make_table("a", 3), None).await.unwrap();
             writer.finish().await.unwrap();
         });
 
@@ -271,8 +271,8 @@ mod http {
             let mut writer = HttpTableWriter::accept(&listener, table_schema(), None)
                 .await
                 .unwrap();
-            writer.write_table(make_table("a", 3)).await.unwrap();
-            writer.write_table(make_table("b", 5)).await.unwrap();
+            writer.write_table(make_table("a", 3), None).await.unwrap();
+            writer.write_table(make_table("b", 5), None).await.unwrap();
             writer.finish().await.unwrap();
         });
 
@@ -299,7 +299,7 @@ mod http {
             HttpTableWriter::post(&format!("http://{addr}/ingest"), table_schema(), None)
                 .await
                 .unwrap();
-        writer.write_table(make_table("a", 4)).await.unwrap();
+        writer.write_table(make_table("a", 4), None).await.unwrap();
         writer.finish().await.unwrap();
         server.await.unwrap();
     }
@@ -411,7 +411,7 @@ mod quic {
             .await
             .unwrap();
         let mut writer = QuicTableWriter::new(send, table_schema(), None).unwrap();
-        writer.write_table(make_table("a", 4)).await.unwrap();
+        writer.write_table(make_table("a", 4), None).await.unwrap();
         writer.finish().await.unwrap();
         server.await.unwrap();
     }
@@ -428,8 +428,8 @@ mod quic {
         let server = tokio::spawn(async move {
             let (_recv, send) = QuicTransport::accept(&listener).await.unwrap();
             let mut writer = QuicTableWriter::new(send, table_schema(), None).unwrap();
-            writer.write_table(make_table("a", 3)).await.unwrap();
-            writer.write_table(make_table("b", 5)).await.unwrap();
+            writer.write_table(make_table("a", 3), None).await.unwrap();
+            writer.write_table(make_table("b", 5), None).await.unwrap();
             writer.finish().await.unwrap();
         });
 
@@ -502,7 +502,7 @@ mod wt {
         .await
         .unwrap();
         let mut writer = WebTransportTableWriter::new(send, table_schema(), None).unwrap();
-        writer.write_table(make_table("a", 4)).await.unwrap();
+        writer.write_table(make_table("a", 4), None).await.unwrap();
         writer.finish().await.unwrap();
         server.await.unwrap();
     }
@@ -516,8 +516,8 @@ mod wt {
         let server = tokio::spawn(async move {
             let (_path, _recv, send) = WebTransport::accept(&listener).await.unwrap();
             let mut writer = WebTransportTableWriter::new(send, table_schema(), None).unwrap();
-            writer.write_table(make_table("a", 3)).await.unwrap();
-            writer.write_table(make_table("b", 5)).await.unwrap();
+            writer.write_table(make_table("a", 3), None).await.unwrap();
+            writer.write_table(make_table("b", 5), None).await.unwrap();
             writer.finish().await.unwrap();
         });
 
@@ -595,7 +595,7 @@ mod tls_wires {
             let mut writer =
                 WebSocketTableWriter::from_halves(read_half, write_half, table_schema(), None)
                     .unwrap();
-            writer.write_table(make_table("a", 3)).await.unwrap();
+            writer.write_table(make_table("a", 3), None).await.unwrap();
             writer.finish().await.unwrap();
         });
 
@@ -640,7 +640,7 @@ mod tls_wires {
         .unwrap();
         let mut writer =
             HttpTableWriter::from_exchange(recv_read, send_write, table_schema(), None).unwrap();
-        writer.write_table(make_table("a", 4)).await.unwrap();
+        writer.write_table(make_table("a", 4), None).await.unwrap();
         writer.finish().await.unwrap();
         server.await.unwrap();
     }

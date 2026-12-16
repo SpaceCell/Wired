@@ -33,6 +33,8 @@ use std::marker::PhantomData;
 use self::parser::{
     IpcDictionaries, decode_record_batch, handle_dictionary_batch, handle_schema_header,
 };
+#[cfg(feature = "table_metadata")]
+use self::parser::extract_metadata;
 use crate::arrow::message::org::apache::arrow::flatbuf as fb;
 use crate::constants::{
     ARROW_MAGIC_NUMBER, ARROW_MAGIC_NUMBER_PADDED, CONTINUATION_SENTINEL, FILE_CLOSING_MAGIC_LEN,
@@ -45,6 +47,8 @@ use crate::traits::frame_decoder::FrameDecoder;
 use crate::traits::stream_buffer::StreamBuffer;
 use crate::utils::{align_8, align_to};
 use minarrow::Field;
+#[cfg(feature = "table_metadata")]
+use minarrow::Table;
 use minarrow::structs::shared_buffer::SharedBuffer;
 
 /// Zero-copy decoder for Arrow IPC frame boundaries.
@@ -499,6 +503,9 @@ pub(crate) fn decode_ipc_frame(
             *shared_cache = None;
             let (table, shared) =
                 decode_record_batch(&rec, fields, dicts, body, 0, body_len, None, limits)?;
+            // The record batch message's custom metadata is the table's metadata.
+            #[cfg(feature = "table_metadata")]
+            let table = Table { metadata: extract_metadata(af_msg.custom_metadata()), ..table };
             *shared_cache = Some(shared);
             Ok(IPCFrameResult::Batch(table))
         }
@@ -611,7 +618,11 @@ pub(crate) fn decode_ipc_payload<B: StreamBuffer>(
         .header_as_record_batch()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing RecordBatch header"))?;
 
-    decode_record_batch(
+    let (table, shared) = decode_record_batch(
         &rec, fields, dicts, payload, body_start, body_len, None, limits,
-    )
+    )?;
+    // The record batch message's custom metadata is the table's metadata.
+    #[cfg(feature = "table_metadata")]
+    let table = Table { metadata: extract_metadata(af_msg.custom_metadata()), ..table };
+    Ok((table, shared))
 }

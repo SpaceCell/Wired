@@ -128,8 +128,7 @@ impl<B: StreamBuffer + Unpin + 'static> TableReader<B> {
 }
 
 impl<B: StreamBuffer + Unpin + 'static> TableReader<B> {
-    /// Poll for the next decoded table paired with the single custom_metadata
-    /// pair from its record batch message.
+    /// Poll for the next table and its optional record batch metadata.
     #[allow(clippy::type_complexity)]
     fn poll_next_keyed(
         &mut self,
@@ -167,8 +166,10 @@ impl<B: StreamBuffer + Unpin + 'static> TableReader<B> {
         }
     }
 
-    /// Read the next decoded table paired with the single custom_metadata pair
-    /// from its record batch message.
+    /// Read the next table and its optional record batch metadata.
+    ///
+    /// The outer `Option` is `None` at end of stream. The metadata is
+    /// `None` when the record batch message has no custom metadata.
     pub async fn read_keyed(&mut self) -> Option<io::Result<(Table, Option<Vec<KeyValue>>)>> {
         std::future::poll_fn(|cx| self.poll_next_keyed(cx)).await
     }
@@ -316,8 +317,8 @@ mod tests {
         let mut writer =
             TableStreamWriter::<Vec64<u8>>::new(schema.clone(), IPCMessageProtocol::Stream, None);
         register_dictionaries_for_table(&mut writer, &table);
-        writer.write(table.clone()).unwrap();
-        writer.write(table.clone()).unwrap();
+        writer.write(table.clone(), None).unwrap();
+        writer.write(table.clone(), None).unwrap();
         writer.finish().unwrap();
         let frames = writer.drain_all_frames();
 
@@ -348,9 +349,9 @@ mod tests {
             TableStreamWriter::<Vec64<u8>>::new(schema.clone(), IPCMessageProtocol::Stream, None);
         register_dictionaries_for_table(&mut writer, &table);
         // three batches
-        writer.write(table.clone()).unwrap();
-        writer.write(table.clone()).unwrap();
-        writer.write(table.clone()).unwrap();
+        writer.write(table.clone(), None).unwrap();
+        writer.write(table.clone(), None).unwrap();
+        writer.write(table.clone(), None).unwrap();
         writer.finish().unwrap();
         let frames = writer.drain_all_frames();
 
@@ -375,8 +376,8 @@ mod tests {
         let mut writer =
             TableStreamWriter::<Vec64<u8>>::new(schema.clone(), IPCMessageProtocol::Stream, None);
         register_dictionaries_for_table(&mut writer, &table);
-        writer.write(table.clone()).unwrap();
-        writer.write(table.clone()).unwrap();
+        writer.write(table.clone(), None).unwrap();
+        writer.write(table.clone(), None).unwrap();
         writer.finish().unwrap();
         let frames = writer.drain_all_frames();
 
@@ -406,8 +407,8 @@ mod tests {
         let mut writer =
             TableStreamWriter::<Vec64<u8>>::new(schema.clone(), IPCMessageProtocol::Stream, None);
         register_dictionaries_for_table(&mut writer, &table);
-        writer.write(table.clone()).unwrap();
-        writer.write(table.clone()).unwrap();
+        writer.write(table.clone(), None).unwrap();
+        writer.write(table.clone(), None).unwrap();
         writer.finish().unwrap();
         let frames = writer.drain_all_frames();
 
@@ -435,7 +436,7 @@ mod tests {
         let mut writer =
             TableStreamWriter::<Vec64<u8>>::new(schema.clone(), IPCMessageProtocol::Stream, None);
         register_dictionaries_for_table(&mut writer, &table);
-        writer.write(table.clone()).unwrap();
+        writer.write(table.clone(), None).unwrap();
         writer.finish().unwrap();
         let frames = writer.drain_all_frames();
 
@@ -478,8 +479,8 @@ mod tests {
         let mut writer =
             TableStreamWriter::<Vec64<u8>>::new(schema.clone(), IPCMessageProtocol::Stream, None);
         register_dictionaries_for_table(&mut writer, &table);
-        writer.write(table.clone()).unwrap();
-        writer.write(table.clone()).unwrap();
+        writer.write(table.clone(), None).unwrap();
+        writer.write(table.clone(), None).unwrap();
         writer.finish().unwrap();
         let frames = writer.drain_all_frames();
 
@@ -508,7 +509,7 @@ mod tests {
         let mut writer =
             TableStreamWriter::<Vec64<u8>>::new(schema.clone(), IPCMessageProtocol::Stream, None);
         register_dictionaries_for_table(&mut writer, &table);
-        writer.write(table.clone()).unwrap();
+        writer.write(table.clone(), None).unwrap();
         writer.finish().unwrap();
         let frames = writer.drain_all_frames();
 

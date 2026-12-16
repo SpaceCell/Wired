@@ -30,9 +30,12 @@ while let Some(result) = reader.next().await {
 use lightstream::models::writers::tcp::TcpTableWriter;
 
 let mut writer = TcpTableWriter::connect("127.0.0.1:9000", schema, None).await?;
-writer.write_table(batch_1).await?;
+writer.write_table(batch_1, None).await?;
 writer.finish().await?;
 ```
+
+The second argument to `write_table` sets custom metadata on the Arrow IPC
+record batch message. Pass `None` to omit it.
 
 Other transports (HTTP/2, QUIC, WebSocket, UDS, files, memory maps) expose the same table-oriented interface.
 
@@ -141,7 +144,7 @@ for table in SyncUdsTableReader::accept(&listener, None)? {
 
 // Sender thread
 let mut writer = SyncUdsTableWriter::connect("/tmp/feed.sock", schema, None)?;
-writer.write_table(batch_1)?;
+writer.write_table(batch_1, None)?;
 writer.finish()?;
 ```
 

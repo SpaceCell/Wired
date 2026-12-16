@@ -30,9 +30,14 @@ pub trait ParallelTransportWriter {
     fn stream_count(&self) -> usize;
 
     /// Writes a table to the next stream in round-robin order.
+    ///
+    /// Pass `Some(pairs)` to attach custom metadata to the Arrow IPC record
+    /// batch message, or `None` to omit caller-supplied metadata. Ordered writers
+    /// always append a sequence ID. Reserve [`SEQ_ID_META_KEY`] for that ID.
     fn write_table(
         &mut self,
         table: impl Into<TableV> + Send,
+        metadata: Option<&[(String, String)]>,
     ) -> impl Future<Output = io::Result<()>> + Send;
 
     /// Writes all tables, distributing them across the available streams.

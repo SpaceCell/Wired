@@ -93,14 +93,21 @@ where
     /// Write a single table or table view, auto-registering dictionaries
     /// from any categorical columns present, then drain encoded frames to
     /// the sink.
-    pub fn write_table(&mut self, table: impl Into<TableV>) -> io::Result<()> {
+    ///
+    /// Pass `Some(pairs)` to attach custom metadata to the Arrow IPC record
+    /// batch message. Pass `None` to omit custom metadata.
+    pub fn write_table(
+        &mut self,
+        table: impl Into<TableV>,
+        metadata: Option<&[(String, String)]>,
+    ) -> io::Result<()> {
         let view: TableV = table.into();
         for (col_idx, col) in view.cols.iter().enumerate() {
             if let Some(values) = dict_values(col.as_tuple_ref().0) {
                 self.inner.register_dictionary(col_idx as i64, values);
             }
         }
-        self.inner.write(view)?;
+        self.inner.write(view, metadata)?;
         self.drain_frames()
     }
 
@@ -110,7 +117,7 @@ where
         I: IntoIterator<Item = Table>,
     {
         for table in tables {
-            self.write_table(table)?;
+            self.write_table(table, None)?;
         }
         self.finish()
     }
@@ -156,7 +163,7 @@ pub fn write_tables_to_file_sync(
     let file = StorageWriter::create(file_path)?;
     let mut writer = SyncTableWriter::<_, Vec64<u8>>::new(file, schema, IPCMessageProtocol::File, None);
     for table in tables {
-        writer.write_table(table.clone())?;
+        writer.write_table(table.clone(), None)?;
     }
     writer.finish()
 }
@@ -279,9 +286,9 @@ mod tests {
             IPCMessageProtocol::File,
             None,
         );
-        writer.write_table(t1.clone()).unwrap();
-        writer.write_table(t2.clone()).unwrap();
-        writer.write_table(t3.clone()).unwrap();
+        writer.write_table(t1.clone(), None).unwrap();
+        writer.write_table(t2.clone(), None).unwrap();
+        writer.write_table(t3.clone(), None).unwrap();
         writer.finish().unwrap();
 
         let reader = FileTableReader::open(&path).unwrap();
@@ -303,8 +310,8 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         let mut writer =
             SyncTableWriter::<_, Vec64<u8>>::new(&mut buf, schema, IPCMessageProtocol::Stream, None);
-        writer.write_table(t1.clone()).unwrap();
-        writer.write_table(t2.clone()).unwrap();
+        writer.write_table(t1.clone(), None).unwrap();
+        writer.write_table(t2.clone(), None).unwrap();
         writer.finish().unwrap();
         drop(writer);
 

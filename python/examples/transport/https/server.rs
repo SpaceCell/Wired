@@ -41,7 +41,7 @@ async fn serve() -> io::Result<()> {
             HttpTransport::accept_tls(&listener, config.clone()).await?;
         let mut writer =
             HttpTableWriter::from_exchange(recv_read, send_write, schema.clone(), None)?;
-        writer.write_table(table.clone()).await?;
+        writer.write_table(table.clone(), None).await?;
         writer.finish().await?;
     }
 }

@@ -41,7 +41,7 @@ async fn serve() -> io::Result<()> {
             WebSocketTransport::accept_tls(&listener, config.clone()).await?;
         let mut writer =
             WebSocketTableWriter::from_halves(read_half, write_half, schema.clone(), None)?;
-        writer.write_table(table.clone()).await?;
+        writer.write_table(table.clone(), None).await?;
         writer.finish().await?;
     }
 }

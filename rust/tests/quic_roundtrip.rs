@@ -228,7 +228,7 @@ async fn test_quic_single_table_roundtrip() {
             3,
             vec!["red".to_string(), "green".to_string(), "blue".to_string()],
         );
-        writer.write_table(write_table).await.unwrap();
+        writer.write_table(write_table, None).await.unwrap();
         writer.finish().await.unwrap();
         conn.closed().await;
     });
@@ -272,9 +272,9 @@ async fn test_quic_multi_table_roundtrip() {
             3,
             vec!["red".to_string(), "green".to_string(), "blue".to_string()],
         );
-        writer.write_table(write_table.clone()).await.unwrap();
-        writer.write_table(write_table.clone()).await.unwrap();
-        writer.write_table(write_table).await.unwrap();
+        writer.write_table(write_table.clone(), None).await.unwrap();
+        writer.write_table(write_table.clone(), None).await.unwrap();
+        writer.write_table(write_table, None).await.unwrap();
         writer.finish().await.unwrap();
         conn.closed().await;
     });
@@ -320,8 +320,8 @@ async fn test_quic_stream_trait() {
             3,
             vec!["red".to_string(), "green".to_string(), "blue".to_string()],
         );
-        writer.write_table(write_table.clone()).await.unwrap();
-        writer.write_table(write_table).await.unwrap();
+        writer.write_table(write_table.clone(), None).await.unwrap();
+        writer.write_table(write_table, None).await.unwrap();
         writer.finish().await.unwrap();
         conn.closed().await;
     });
@@ -375,7 +375,7 @@ async fn test_quic_parallel_roundtrip() {
                 .await
                 .unwrap();
         for _ in 0..TABLES {
-            writer.write_table(write_table.clone()).await.unwrap();
+            writer.write_table(write_table.clone(), None).await.unwrap();
         }
         writer.finish().await.unwrap();
         conn.closed().await;
@@ -426,8 +426,8 @@ async fn test_quic_read_to_super_table() {
             3,
             vec!["red".to_string(), "green".to_string(), "blue".to_string()],
         );
-        writer.write_table(write_table.clone()).await.unwrap();
-        writer.write_table(write_table).await.unwrap();
+        writer.write_table(write_table.clone(), None).await.unwrap();
+        writer.write_table(write_table, None).await.unwrap();
         writer.finish().await.unwrap();
         conn.closed().await;
     });
@@ -534,7 +534,7 @@ async fn test_quic_parallel_ordering_and_round_robin() {
             .await
             .unwrap();
         for i in 0..TABLES {
-            writer.write_table(make_marked_table(i)).await.unwrap();
+            writer.write_table(make_marked_table(i), None).await.unwrap();
         }
         writer.finish().await.unwrap();
         conn.closed().await;
@@ -601,7 +601,7 @@ async fn test_quic_parallel_ordered_uneven_streams() {
                 .await
                 .unwrap();
         for i in 0..TABLES {
-            writer.write_table(make_marked_table(i)).await.unwrap();
+            writer.write_table(make_marked_table(i), None).await.unwrap();
         }
         writer.finish().await.unwrap();
         conn.closed().await;
@@ -656,7 +656,7 @@ async fn test_quic_parallel_dictionary_per_stream() {
             .await
             .unwrap();
         for _ in 0..TABLES {
-            writer.write_table(write_table.clone()).await.unwrap();
+            writer.write_table(write_table.clone(), None).await.unwrap();
         }
         writer.finish().await.unwrap();
         conn.closed().await;
@@ -707,7 +707,7 @@ async fn test_quic_parallel_backpressure_under_load() {
             .await
             .unwrap();
         for i in 0..TABLES {
-            writer.write_table(make_marked_table(i)).await.unwrap();
+            writer.write_table(make_marked_table(i), None).await.unwrap();
         }
         writer.finish().await.unwrap();
         conn.closed().await;
@@ -758,7 +758,7 @@ async fn test_quic_parallel_finish_reports_error() {
         // Keep pushing until a stream error propagates back through the
         // producer, then report what finish makes of the failed streams.
         for i in 0..2000 {
-            if writer.write_table(make_marked_table(i)).await.is_err() {
+            if writer.write_table(make_marked_table(i), None).await.is_err() {
                 break;
             }
         }
