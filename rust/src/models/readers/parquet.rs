@@ -4,45 +4,39 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! # Parquet table reader - *reads into `minarrow::Table`*
+//! # Parquet table reader
 //!
-//! Reads flat-schema Parquet files written by lightstream or by other
-//! writers such as parquet-cpp (pyarrow) into a fully materialised Table.
+//! Reads flat Parquet schemas into an in-memory `minarrow::Table`.
 //!
-//! ## Features
-//! - DataPageV1 and DataPageV2 page layouts, across any number of row groups
-//! - Hybrid RLE/bit-packed definition levels and dictionary indices
-//! - `PLAIN`, `RLE_DICTIONARY` and `PLAIN_DICTIONARY` value encodings, plus
-//!   `RLE` booleans. Dictionary-encoded columns of any physical type are
-//!   expanded on read.
-//! - Optional feature-gated Snappy / Zstd compression
-//! - Type maps to Arrow/Minarrow - {i32, i64, u32, u64, f32, f64, bool, utf8
-//!   dictionary<u32/u64, and date32/date64 via `datetime` feature}
-//! - No nested type support
-//! - Works with any `Read + Seek`
-//! - Reads into memory - no mmap zero-copy like IPC at the present time.
+//! - Supports DataPageV1 and DataPageV2 across multiple row groups.
+//! - Supports `PLAIN`, `RLE_DICTIONARY`, and `PLAIN_DICTIONARY` value encodings,
+//!   as well as `RLE` for booleans.
+//! - Supports Snappy and Zstd with the corresponding features enabled.
+//! - Accepts any `Read + Seek` source.
 //!
-//! ## Types
-//! The schema element decides the column type: its physical type plus the
-//! `LogicalType` annotation, or the legacy converted type when that is all
-//! the writer recorded. Page encodings do not take part, so a
-//! dictionary-encoded column reads as the type its schema element names.
-//! Categorical columns written by lightstream therefore come back as UTF8
-//! string columns. UTF8 columns use 32-bit offsets and widen to
-//! `LargeString` only when the column's data outgrows them.
+//! The reader derives the column type from its Parquet physical type and
+//! logical annotation. It uses the legacy converted type if the logical
+//! annotation is absent or unsupported.
 //!
-//! ## Outputs
-//! On success returns a fully materialised `Table`; otherwise yields an `IOError`
-//! for malformed footers/headers, unsupported encodings, or truncated pages.
+//! Compatible fields in the `ARROW:schema` footer entry supply the Arrow
+//! type and field metadata. This preserves types such as categorical,
+//! `Date64`, and second-resolution timestamps. With `table_metadata` enabled,
+//! the reader also restores table metadata from the Arrow schema.
+//!
+//! The reader expands dictionary-encoded values for ordinary columns and
+//! retains dictionary codes for categorical columns.
+
 
 use std::collections::{BTreeMap, HashSet};
 use std::convert::TryInto;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
+
 use crate::compression::{Compression, decompress};
-use crate::constants::PARQUET_MAGIC;
+use crate::constants::{PARQUET_ARROW_SCHEMA_KEY, PARQUET_MAGIC};
 use crate::error::IoError;
+use crate::models::decoders::base64::decode_base64;
 #[cfg(feature = "datetime")]
 use crate::models::decoders::parquet::{decode_datetime32_plain, decode_datetime64_plain};
 use crate::models::decoders::parquet::{
@@ -50,16 +44,23 @@ use crate::models::decoders::parquet::{
     decode_int64_plain, decode_string_plain, decode_uint32_as_int32_plain,
     decode_uint64_as_int64_plain,
 };
+use crate::enums::IPCMessageProtocol;
+use crate::models::readers::ipc::sync_table::SyncTableReader;
 use crate::models::encoders::parquet::metadata::{
     ColumnChunkMeta, ColumnMetadata, DataPageHeader, DataPageHeaderV2, DictionaryPageHeader,
     FileMetaData, PageHeader, PageType, RowGroupMeta, SchemaElement, Statistics,
 };
+#[cfg(feature = "datetime")]
+use crate::models::types::parquet::temporal_unit_scale;
 use crate::models::types::parquet::{
-    ParquetEncoding, ParquetLogicalType, ParquetPhysicalType, parquet_to_arrow_type,
+    ParquetEncoding, ParquetLogicalType, ParquetPhysicalType, arrow_type_to_parquet,
+    parquet_to_arrow_type,
 };
+use minarrow::ffi::arrow_dtype::CategoricalIndexType;
 use minarrow::{
-    Array, ArrowType, Bitmask, BooleanArray, CategoricalArray, Field, FieldArray, FloatArray, IntegerArray,
-    NumericArray, StringArray, Table, TextArray, Vec64, vec64,
+    Array, ArrowType, Bitmask, BooleanArray, CategoricalArray, Consolidate, Field, FieldArray,
+    FloatArray, Integer, IntegerArray, NumericArray, StringArray, SuperArray, Table, TextArray, Vec64,
+    vec64,
 };
 #[cfg(feature = "decimal")]
 use minarrow::DecimalArray;
@@ -154,16 +155,14 @@ pub fn load_parquet_table_cols<R: Read + Seek>(
 /// `projection` is `Some`, only columns whose names appear in the set are
 /// read. Skipped columns never hit disk.
 ///
-/// ## Behaviour
-/// - Values arrive in the Parquet layout, where a page's value section
-///   holds non-null entries only. Each page is decoded to PLAIN entries and
-///   scattered against its definition levels, so [`decode_column`] always
-///   receives one entry per row.
-/// - Dictionary-encoded pages of any physical type are expanded through
-///   the row group's dictionary, so dictionary encoding stays a storage
-///   detail of the writer and the column keeps its schema type.
-/// - Repeated (nested) columns and unknown compression codecs are
-///   reported as errors rather than decoded.
+/// Each data page stores values only for non-null rows. For ordinary
+/// columns, the reader decodes values to PLAIN format and uses definition
+/// levels to align them with their rows before calling [`decode_column`].
+/// Categorical columns use each row group's dictionary and index codes.
+///
+/// Returns an error for repeated columns or unsupported compression codecs.
+/// If the IPC decoder cannot parse `ARROW:schema`, the reader uses the
+/// Parquet schema.
 fn read_parquet_impl<R: Read + Seek>(
     mut r: R,
     projection: Option<HashSet<String>>,
@@ -183,6 +182,25 @@ fn read_parquet_impl<R: Read + Seek>(
     r.read_exact(&mut footer)?;
     let mut cur = Cursor::new(&footer);
     let meta = parse_file_metadata(&mut cur)?;
+    // Decode the base64-encoded IPC schema. Use the Parquet schema if decoding fails.
+    let arrow_schema = meta
+        .key_value_metadata
+        .as_ref()
+        .and_then(|kv| kv.get(PARQUET_ARROW_SCHEMA_KEY))
+        .and_then(|value| decode_base64(value).ok())
+        .and_then(|bytes| {
+            let len = bytes.len();
+            let mut reader = SyncTableReader::<_, Vec<u8>>::new(
+                Cursor::new(bytes),
+                len,
+                IPCMessageProtocol::Stream,
+                None,
+            );
+            // The footer entry ends after the schema message. Ignore the
+            // incomplete-stream error and use the decoded schema.
+            let _ = reader.read_next();
+            Some((reader.schema()?.to_vec(), reader.schema_metadata().clone()))
+        });
 
     // Leaf schema elements carry a physical type and the root group element
     // does not. Leaves sit in schema order, which is also the order of the
@@ -192,6 +210,13 @@ fn read_parquet_impl<R: Read + Seek>(
         .iter()
         .filter_map(|se| se.type_.map(|ty| (se, ty)))
         .collect();
+
+    // The original Arrow fields, aligned with the leaves when the file
+    // records one Arrow field per leaf.
+    let arrow_fields: &[Field] = match &arrow_schema {
+        Some((fields, _)) if fields.len() == leaves.len() => fields,
+        _ => &[],
+    };
 
     // Validate projection names against schema before reading any data
     if let Some(ref proj) = projection {
@@ -243,15 +268,37 @@ fn read_parquet_impl<R: Read + Seek>(
             }
         };
 
-        let ty = parquet_to_arrow_type(physical, logical_type_from_schema(leaf))?;
+        // Match the field name and both Parquet types before applying Arrow metadata.
+        let logical = logical_type_from_schema(leaf);
+        let stored_type = (
+            physical,
+            logical.clone().unwrap_or(ParquetLogicalType::NoneType),
+        );
+        let stored = arrow_fields.get(col_idx).filter(|field| {
+            field.name == leaf.name
+                && arrow_type_to_parquet(&field.dtype).is_ok_and(|m| m == stored_type)
+        });
+        let ty = match stored {
+            Some(field) => field.dtype.clone(),
+            None => parquet_to_arrow_type(physical, logical)?,
+        };
         let layout = ValueLayout::of(physical, leaf.type_length)?;
+        // Retain dictionary codes for categorical columns.
+        let categorical = match &ty {
+            ArrowType::Dictionary(index) if layout == ValueLayout::LengthPrefixed => Some(index.clone()),
+            _ => None,
+        };
 
         let mut def_levels: Vec<bool> = Vec::new();
         let mut values: Vec<u8> = Vec::new();
+        // Store each row group's dictionary and its pages' encodings, payloads, and row counts.
+        let mut categorical_parts: Vec<(Vec<(ParquetEncoding, Vec<u8>, usize)>, Vec<Vec<u8>>)> =
+            Vec::new();
 
         for rg in &meta.row_groups {
             let cmeta = &rg.columns[col_idx].meta_data;
             let codec = map_codec(cmeta.codec)?;
+            let mut pages: Vec<(ParquetEncoding, Vec<u8>, usize)> = Vec::new();
 
             // The row group's dictionary entries without their PLAIN length
             // prefix.
@@ -302,6 +349,24 @@ fn read_parquet_impl<R: Read + Seek>(
                 };
                 let n_valid = page_defs.iter().filter(|&&v| v).count();
 
+                if categorical.is_some() {
+                    // Value sections are decoded into codes at the column's
+                    // index width once the row group's pages are read.
+                    if !matches!(
+                        encoding,
+                        ParquetEncoding::RleDictionary | ParquetEncoding::PlainDictionary | ParquetEncoding::Plain
+                    ) {
+                        return Err(IoError::UnsupportedEncoding(format!(
+                            "{encoding:?} for column '{}'",
+                            leaf.name
+                        )));
+                    }
+                    pages.push((encoding, page_values, page_defs.len()));
+                    levels_read += page_defs.len();
+                    def_levels.extend(page_defs);
+                    continue;
+                }
+
                 // PLAIN entries for the page's non-null values. Boolean pages
                 // unpack to one byte per value here so every physical type
                 // scatters through the same fixed or length-prefixed layout.
@@ -325,7 +390,7 @@ fn read_parquet_impl<R: Read + Seek>(
                     }
                     (ParquetEncoding::Plain, _) => page_values,
                     (ParquetEncoding::RleDictionary | ParquetEncoding::PlainDictionary, _) => {
-                        let indices = if n_valid == 0 {
+                        let indices: Vec64<u32> = if n_valid == 0 {
                             Vec64::new()
                         } else {
                             decode_dictionary_indices_rle(&page_values, n_valid)?
@@ -354,6 +419,9 @@ fn read_parquet_impl<R: Read + Seek>(
                 levels_read += page_defs.len();
                 def_levels.extend(page_defs);
             }
+            if categorical.is_some() {
+                categorical_parts.push((pages, dict_entries));
+            }
         }
 
         if def_levels.len() != meta.num_rows as usize {
@@ -380,15 +448,38 @@ fn read_parquet_impl<R: Read + Seek>(
             )));
         }
 
-        let null_count = def_levels.iter().filter(|&&b| !b).count();
-        let array = decode_column(&ty, physical, layout, &values, def_levels.len(), def_levels)?;
+        let array = match categorical {
+            // Consolidation merges row-group dictionaries and remaps their codes.
+            Some(index) => {
+                let mut offset = 0usize;
+                let mut chunks = Vec::with_capacity(categorical_parts.len());
+                for (pages, entries) in categorical_parts {
+                    let n_rows: usize = pages.iter().map(|(_, _, n_rows)| n_rows).sum();
+                    let defs = &def_levels[offset..offset + n_rows];
+                    offset += n_rows;
+                    let text = match index {
+                        #[cfg(feature = "default_categorical_8")]
+                        CategoricalIndexType::UInt8 => TextArray::Categorical8(Arc::new(build_cat(pages, entries, defs)?)),
+                        #[cfg(feature = "extended_categorical")]
+                        CategoricalIndexType::UInt16 => TextArray::Categorical16(Arc::new(build_cat(pages, entries, defs)?)),
+                        CategoricalIndexType::UInt32 => TextArray::Categorical32(Arc::new(build_cat(pages, entries, defs)?)),
+                        #[cfg(feature = "extended_categorical")]
+                        CategoricalIndexType::UInt64 => TextArray::Categorical64(Arc::new(build_cat(pages, entries, defs)?)),
+                    };
+                    chunks.push(Array::TextArray(text));
+                }
+                SuperArray::from_arrays(chunks).consolidate()
+            }
+            None => decode_column(&ty, physical, layout, &values, def_levels.len(), def_levels)?,
+        };
+        let null_count = array.null_count();
 
         columns.push(FieldArray {
             field: Field {
                 name: leaf.name.clone(),
-                dtype: ty,
+                dtype: array.arrow_type(),
                 nullable: max_def_level > 0,
-                metadata: Default::default(),
+                metadata: stored.map(|field| field.metadata.clone()).unwrap_or_default(),
             }
             .into(),
             array,
@@ -396,10 +487,14 @@ fn read_parquet_impl<R: Read + Seek>(
         });
     }
 
+    #[cfg(not(feature = "table_metadata"))]
+    let _ = arrow_schema;
     Ok(Table {
         cols: columns,
         n_rows: meta.num_rows as usize,
         name: String::new(),
+        #[cfg(feature = "table_metadata")]
+        metadata: arrow_schema.map(|(_, metadata)| metadata).unwrap_or_default(),
         ..Default::default()
     })
 }
@@ -607,8 +702,9 @@ fn read_data_page_v2<R: Read>(
 ///
 /// `buf` holds one entry per row in the layout the PLAIN decoders expect,
 /// with a zero entry under each null. `physical` and `layout` describe the
-/// entries for types with more than one storage form, which for now means
-/// decimals stored as INT32, INT64 or FIXED_LEN_BYTE_ARRAY.
+/// entries for types with more than one storage form, which are decimals
+/// stored as INT32, INT64 or FIXED_LEN_BYTE_ARRAY, and temporal types stored
+/// as INT32 or INT64.
 #[cfg_attr(not(feature = "decimal"), allow(unused_variables))]
 fn decode_column(
     ty: &ArrowType,
@@ -621,7 +717,26 @@ fn decode_column(
     let mask = Some(Bitmask::from_bools(&def_levels));
 
     Ok(match ty {
+        // A Null column has definition levels only.
+        ArrowType::Null => Array::Null,
+
         // numerics
+        #[cfg(feature = "extended_numeric_types")]
+        ArrowType::Int8 => Array::NumericArray(NumericArray::Int8(Arc::new(
+            IntegerArray::from_vec64(decode_int32_plain(buf)?, mask),
+        ))),
+        #[cfg(feature = "extended_numeric_types")]
+        ArrowType::Int16 => Array::NumericArray(NumericArray::Int16(Arc::new(
+            IntegerArray::from_vec64(decode_int32_plain(buf)?, mask),
+        ))),
+        #[cfg(feature = "extended_numeric_types")]
+        ArrowType::UInt8 => Array::NumericArray(NumericArray::UInt8(Arc::new(
+            IntegerArray::from_vec64(decode_int32_plain(buf)?, mask),
+        ))),
+        #[cfg(feature = "extended_numeric_types")]
+        ArrowType::UInt16 => Array::NumericArray(NumericArray::UInt16(Arc::new(
+            IntegerArray::from_vec64(decode_int32_plain(buf)?, mask),
+        ))),
         ArrowType::Int32 => Array::NumericArray(NumericArray::Int32(Arc::new(
             IntegerArray::from_vec64(decode_int32_plain(buf)?, mask),
         ))),
@@ -668,22 +783,69 @@ fn decode_column(
             })))
         }
 
-        // temporal. DATE and TIME(MILLIS) are INT32, every other unit INT64.
+        // temporal. Values arrive in the unit and width of the column's
+        // Parquet annotation, which `temporal_unit_scale` relates to the
+        // Arrow type. Date32 and Time32 use 32-bit values and every other
+        // temporal type 64-bit values.
         #[cfg(feature = "datetime")]
-        ArrowType::DateTime(dt @ (Dt::Date32 | Dt::Time32(_))) => Array::TemporalArray(
-            TemporalArray::Datetime32(Arc::new(DatetimeArray {
-                data: decode_datetime32_plain(buf)?.into(),
-                null_mask: mask,
-                dtype: dt.clone(),
-            })),
-        ),
-        #[cfg(feature = "datetime")]
-        ArrowType::DateTime(dt @ (Dt::Timestamp(_, _) | Dt::Time64(_))) => {
-            Array::TemporalArray(TemporalArray::Datetime64(Arc::new(DatetimeArray {
-                data: decode_datetime64_plain(buf)?.into(),
-                null_mask: mask,
-                dtype: dt.clone(),
-            })))
+        ArrowType::DateTime(dt) => {
+            let (mul, div) = temporal_unit_scale(ty);
+            let narrow = matches!(dt, Dt::Date32 | Dt::Time32(_));
+            match (physical, narrow) {
+                (ParquetPhysicalType::Int32, true) if (mul, div) == (1, 1) => {
+                    Array::TemporalArray(TemporalArray::Datetime32(Arc::new(DatetimeArray {
+                        data: decode_datetime32_plain(buf)?.into(),
+                        null_mask: mask,
+                        dtype: dt.clone(),
+                    })))
+                }
+                (ParquetPhysicalType::Int64, false) if (mul, div) == (1, 1) => {
+                    Array::TemporalArray(TemporalArray::Datetime64(Arc::new(DatetimeArray {
+                        data: decode_datetime64_plain(buf)?.into(),
+                        null_mask: mask,
+                        dtype: dt.clone(),
+                    })))
+                }
+                // The stored unit or width differs from the Arrow type, so
+                // the write-side scaling is reversed and the width changed.
+                _ => {
+                    let stored: Vec64<i64> = match physical {
+                        ParquetPhysicalType::Int32 => decode_datetime32_plain(buf)?
+                            .iter()
+                            .map(|&v| v as i64)
+                            .collect(),
+                        ParquetPhysicalType::Int64 => decode_datetime64_plain(buf)?,
+                        other => {
+                            return Err(IoError::UnsupportedType(format!(
+                                "{dt:?} stored as {other:?}"
+                            )));
+                        }
+                    };
+                    let values = stored.iter().map(|&v| v * div / mul);
+                    if narrow {
+                        let data = values
+                            .map(|v| {
+                                i32::try_from(v).map_err(|_| {
+                                    IoError::Format(format!(
+                                        "{dt:?} value {v} does not fit 32 bits"
+                                    ))
+                                })
+                            })
+                            .collect::<Result<Vec64<i32>, IoError>>()?;
+                        Array::TemporalArray(TemporalArray::Datetime32(Arc::new(DatetimeArray {
+                            data: data.into(),
+                            null_mask: mask,
+                            dtype: dt.clone(),
+                        })))
+                    } else {
+                        Array::TemporalArray(TemporalArray::Datetime64(Arc::new(DatetimeArray {
+                            data: values.collect::<Vec64<i64>>().into(),
+                            null_mask: mask,
+                            dtype: dt.clone(),
+                        })))
+                    }
+                }
+            }
         }
 
         // decimals
@@ -743,45 +905,83 @@ fn decode_column(
 
 // categorical builders
 
-fn build_cat32(idx: Vec64<u32>, dict_raw: &[Vec<u8>], mask: Option<Bitmask>) -> Array {
-    let dict = dict_raw
-        .iter()
-        .map(|b| String::from_utf8(b.clone()).unwrap())
-        .collect::<Vec64<_>>()
-        .into();
-    Array::TextArray(TextArray::Categorical32(Arc::new(CategoricalArray::new(
-        idx,
-        dict,
-        mask,
-    ))))
-}
-
-#[cfg(feature = "default_categorical_8")]
-fn build_cat8(idx: Vec64<u32>, dict_raw: &[Vec<u8>], mask: Option<Bitmask>) -> Array {
-    let dict = dict_raw
-        .iter()
-        .map(|b| String::from_utf8(b.clone()).unwrap())
-        .collect::<Vec64<_>>();
-    let idx8: Vec64<u8> = idx.iter().map(|&v| v as u8).collect();
-    Array::TextArray(TextArray::Categorical8(Arc::new(CategoricalArray::new(
-        idx8,
-        dict,
-        mask,
-    ))))
-}
-
-#[cfg(all(feature = "extended_categorical", feature = "large_string"))]
-fn build_cat64(idx: Vec64<u64>, dict_raw: &[Vec<u8>], mask: Option<Bitmask>) -> Array {
-    let dict = dict_raw
-        .iter()
-        .map(|b| String::from_utf8(b.clone()).unwrap())
-        .collect::<Vec64<_>>()
-        .into();
-    Array::TextArray(TextArray::Categorical64(Arc::new(CategoricalArray::new(
-        idx,
-        dict,
-        mask,
-    ))))
+/// Builds a categorical array for one row group.
+///
+/// Each page supplies its encoding, value section, and row count.
+/// Dictionary-encoded data pages supply indices of type `T`. Values in `PLAIN` data
+/// pages are appended to the dictionary and assigned new indices.
+/// Definition levels identify null rows, which receive a zero placeholder.
+///
+/// Returns `IoError::Format` for out-of-range indices or a value count
+/// that disagrees with the definition levels. Dictionary entries must be
+/// valid UTF-8.
+fn build_cat<T: Integer>(
+    pages: Vec<(ParquetEncoding, Vec<u8>, usize)>,
+    mut entries: Vec<Vec<u8>>,
+    def_levels: &[bool],
+) -> Result<CategoricalArray<T>, IoError> {
+    let width_error = || IoError::Format("categorical dictionary exceeds its index width".into());
+    let mut codes: Vec64<T> = Vec64::new();
+    let mut offset = 0usize;
+    for (encoding, values, n_rows) in pages {
+        let page_defs = &def_levels[offset..offset + n_rows];
+        offset += n_rows;
+        let n_valid = page_defs.iter().filter(|&&valid| valid).count();
+        let page_start = codes.len();
+        // The page's non-null codes are appended to `codes`.
+        match encoding {
+            ParquetEncoding::Plain => {
+                let start = entries.len();
+                entries.extend(parse_dictionary_values(&values)?);
+                for code in start..entries.len() {
+                    codes.push(T::try_from(code).map_err(|_| width_error())?);
+                }
+            }
+            _ if n_valid == 0 => {}
+            _ => {
+                let page_codes = decode_dictionary_indices_rle::<T>(&values, n_valid)?;
+                if let Some(&code) = page_codes.iter().find(|&&code| Integer::to_usize(code) >= entries.len()) {
+                    return Err(IoError::Format(format!(
+                        "dictionary index {} out of range",
+                        Integer::to_usize(code)
+                    )));
+                }
+                // The first page's codes become the row group's buffer.
+                // Later pages are appended to it.
+                if codes.is_empty() {
+                    codes = page_codes;
+                } else {
+                    codes.extend_from_slice(&page_codes);
+                }
+            }
+        }
+        if codes.len() - page_start != n_valid {
+            return Err(IoError::Format("value section does not match its definition levels".into()));
+        }
+        if n_valid < n_rows {
+            // Fill rows in reverse order to avoid overwriting unread codes.
+            codes.resize(page_start + n_rows, T::zero());
+            let mut src = page_start + n_valid;
+            for (row, &is_valid) in page_defs.iter().enumerate().rev() {
+                codes[page_start + row] = if is_valid {
+                    src -= 1;
+                    codes[src]
+                } else {
+                    T::zero()
+                };
+            }
+        }
+    }
+    if !entries.is_empty() {
+        T::try_from(entries.len() - 1).map_err(|_| width_error())?;
+    }
+    let unique_values = entries
+        .into_iter()
+        .map(String::from_utf8)
+        .collect::<Result<Vec64<String>, _>>()?;
+    let mask = def_levels.iter().any(|&valid| !valid).then(|| Bitmask::from_bools(def_levels));
+    // Codes are checked against the entries page by page.
+    Ok(CategoricalArray::from_parts(codes, unique_values, mask))
 }
 
 // RLE/bit-packed Hybrid decoder
@@ -1016,9 +1216,9 @@ fn parse_schema_element<R: Read>(r: &mut R) -> Result<SchemaElement, IoError> {
 
 /// Parse the `LogicalType` union of a schema element.
 ///
-/// The union holds one struct field whose id names the annotation: STRING
-/// 1, DECIMAL 5, DATE 6, TIME 7, TIMESTAMP 8, INTEGER 10. TIME and
-/// TIMESTAMP carry `isAdjustedToUTC` and a `TimeUnit` union of MILLIS 1,
+/// The union contains one struct field, and the field id selects the
+/// annotation: STRING 1, DECIMAL 5, DATE 6, TIME 7, TIMESTAMP 8, INTEGER 10,
+/// UNKNOWN 11. TIME and TIMESTAMP include `isAdjustedToUTC` and a `TimeUnit` union of MILLIS 1,
 /// MICROS 2 and NANOS 3. Annotations outside the supported set, such as
 /// MAP, LIST, JSON and UUID, return `None` and the column falls back to
 /// its converted type.
@@ -1100,6 +1300,10 @@ fn parse_logical_type<R: Read>(r: &mut R) -> Result<Option<ParquetLogicalType>, 
                     (8, 3) => Some(ParquetLogicalType::TimestampNanos { utc }),
                     _ => None,
                 }
+            }
+            11 => {
+                thrift_skip_value(r, TC_STRUCT)?;
+                Some(ParquetLogicalType::Unknown)
             }
             10 => {
                 let mut inner = 0i16;
@@ -1744,5 +1948,64 @@ mod tests {
             }
             _ => panic!("unexpected array {:?}", array),
         }
+    }
+
+    /// Encodes `codes` as an `RLE_DICTIONARY` page of `n_rows` rows.
+    fn dictionary_page(codes: &[u32], n_rows: usize) -> (ParquetEncoding, Vec<u8>, usize) {
+        let mut values = Vec::new();
+        encode_dictionary_indices_rle(codes, &mut values).unwrap();
+        (ParquetEncoding::RleDictionary, values, n_rows)
+    }
+
+    #[test]
+    fn categorical_row_groups_consolidate_into_one_dictionary() {
+        // The second row group lists its entries in another order, and its
+        // second page falls back to PLAIN values with a null row.
+        let first = build_cat::<u32>(
+            vec![dictionary_page(&[0, 1, 0], 3)],
+            vec![b"red".to_vec(), b"blue".to_vec()],
+            &[true; 3],
+        )
+        .unwrap();
+        let mut plain = (5u32).to_le_bytes().to_vec();
+        plain.extend_from_slice(b"green");
+        let second = build_cat::<u32>(
+            vec![dictionary_page(&[1, 0], 2), (ParquetEncoding::Plain, plain, 2)],
+            vec![b"blue".to_vec(), b"red".to_vec()],
+            &[true, true, true, false],
+        )
+        .unwrap();
+        assert_eq!(second.data.as_slice(), &[1, 0, 2, 0]);
+        let chunks = vec![
+            Array::TextArray(TextArray::Categorical32(Arc::new(first))),
+            Array::TextArray(TextArray::Categorical32(Arc::new(second))),
+        ];
+        let Array::TextArray(TextArray::Categorical32(cat)) = SuperArray::from_arrays(chunks).consolidate() else {
+            panic!("expected a Categorical32 column");
+        };
+        let observed: Vec<Option<&str>> = (0..7).map(|i| cat.get_str(i)).collect();
+        assert_eq!(
+            observed,
+            vec![Some("red"), Some("blue"), Some("red"), Some("red"), Some("blue"), Some("green"), None]
+        );
+        assert_eq!(cat.unique_values(), &["red", "blue", "green"]);
+    }
+
+    #[cfg(feature = "default_categorical_8")]
+    #[test]
+    fn build_cat_rejects_dictionaries_wider_than_the_index() {
+        let entries: Vec<Vec<u8>> = (0..300).map(|i| i.to_string().into_bytes()).collect();
+        // Codes wider than u8 are rejected during decoding.
+        let wide_code = build_cat::<u8>(vec![dictionary_page(&[299], 1)], entries.clone(), &[true]);
+        assert!(matches!(wide_code, Err(IoError::Format(_))));
+        // Dictionaries with more entries than u8 codes are rejected.
+        let wide_dictionary = build_cat::<u8>(vec![dictionary_page(&[0], 1)], entries, &[true]);
+        assert!(matches!(wide_dictionary, Err(IoError::Format(_))));
+    }
+
+    #[test]
+    fn build_cat_rejects_codes_outside_the_dictionary() {
+        let result = build_cat::<u32>(vec![dictionary_page(&[0, 2], 2)], vec![b"a".to_vec(), b"b".to_vec()], &[true; 2]);
+        assert!(matches!(result, Err(IoError::Format(_))));
     }
 }

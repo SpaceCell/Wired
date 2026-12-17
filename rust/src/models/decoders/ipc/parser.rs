@@ -52,7 +52,7 @@ use crate::debug_println;
 use crate::models::decoders::limits::DecodeLimits;
 use crate::{AFMessage, AFMessageHeader};
 use minarrow::structs::dictionary::CategoryManagerT;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Used for parsing a RecordBatch into a Minarrow `Table`.
 ///
@@ -1797,12 +1797,14 @@ fn categorical_on_dictionary<T: Integer>(
 }
 
 /// Decodes the fields of an Arrow IPC schema and registers their dictionary IDs.
+///
+/// Returns the fields and the schema's custom metadata.
 #[inline(always)]
 pub fn handle_schema_header(
     af_msg: &fb::Message,
     dictionaries: &mut IpcDictionaries,
     limits: DecodeLimits,
-) -> io::Result<Vec<Field>> {
+) -> io::Result<(Vec<Field>, BTreeMap<String, String>)> {
     // 1. Validate Flatbuffer version
     let version = af_msg.version();
     match version {
@@ -1854,7 +1856,7 @@ pub fn handle_schema_header(
         column_ids.push(fb_field.dictionary().map(|encoding| encoding.id()));
     }
     dictionaries.declare_columns(&fields, column_ids)?;
-    Ok(fields)
+    Ok((fields, extract_metadata(schema.custom_metadata())))
 }
 
 /// Converts a FlatBuffers Arrow Field definition to an Arrow [`Field`] struct.
@@ -1880,10 +1882,7 @@ pub fn convert_flatbuffers_to_arrow_field(fb_field: &fb::Field) -> io::Result<Fi
     })
 }
 
-/// Extracts user-defined key-value metadata from a FlatBuffers Arrow Field
-/// or Message.
-///
-/// Converts FlatBuffers custom metadata into a key-value [`BTreeMap`].
+/// Collects custom metadata from an Arrow field, schema, or message into a [`BTreeMap`].
 pub(crate) fn extract_metadata<'a>(
     meta_vec: Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<fb::KeyValue<'a>>>>,
 ) -> std::collections::BTreeMap<String, String> {
@@ -2708,7 +2707,7 @@ mod tests {
             build_categorical_schema_message(&[("first", 32, 9), ("second", second_width, 3)]);
         let schema_msg = flatbuffers::root::<fbm::Message>(&schema_bytes).unwrap();
         let mut dicts = IpcDictionaries::default();
-        let fields =
+        let (fields, _) =
             handle_schema_header(&schema_msg, &mut dicts, DecodeLimits::default()).unwrap();
         assert_eq!(dicts.column_id(0), Some(9));
         assert_eq!(dicts.column_id(1), Some(3));

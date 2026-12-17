@@ -167,7 +167,7 @@ lbuffer = ["minarrow/lbuffer"]
 table_metadata = ["minarrow/table_metadata"]
 mmap = ["dep:libc"]
 
-# Adds parquet IO
+# Parquet I/O uses base64 for the `ARROW:schema` footer entry.
 parquet = []
 
 # CSV reader/writer/encoder/decoder. Pulls in itoa+ryu+memchr for

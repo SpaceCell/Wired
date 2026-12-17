@@ -14,6 +14,7 @@
 //!
 //! Uses the generated FlatBuffers types under `src/arrow/*`, that are built from `src/flatb/*`.
 
+use std::collections::BTreeMap;
 use std::io::{self};
 
 use minarrow::ffi::arrow_dtype::CategoricalIndexType;
@@ -32,6 +33,8 @@ use crate::traits::stream_buffer::StreamBuffer;
 ///
 /// # Arguments
 /// - `fields`: Slice of Arrow [`Field`] definitions.
+/// - `metadata`: Schema-level key-value metadata, such as a Table's
+///   metadata, stored as the schema's `custom_metadata` when not empty.
 ///
 /// # Returns
 /// IPC-encoded schema message (suitable for inclusion in an IPC frame).
@@ -41,10 +44,13 @@ use crate::traits::stream_buffer::StreamBuffer;
 pub fn build_flatbuf_schema(
     fbb: &mut flatbuffers::FlatBufferBuilder<'static>,
     schema: &[Field],
+    metadata: &BTreeMap<String, String>,
 ) -> io::Result<Vec<u8>> {
     fbb.reset();
     let fb_fields = build_flatbuf_fields(fbb, schema)?;
     let fields_vec = fbb.create_vector(&fb_fields);
+    let custom_metadata =
+        (!metadata.is_empty()).then(|| build_flatbuf_key_values(fbb, metadata));
 
     // let features_vec = fbb.create_vector(&[fbm::Feature::UNUSED]);
     let schema_obj = fbm::Schema::create(
@@ -52,7 +58,7 @@ pub fn build_flatbuf_schema(
         &fbm::SchemaArgs {
             endianness: fbm::Endianness::Little,
             fields: Some(fields_vec),
-            custom_metadata: None,
+            custom_metadata,
             features: None, // features: Some(features_vec)
         },
     );
@@ -70,6 +76,24 @@ pub fn build_flatbuf_schema(
     let flatbuffers = fbb.finished_data().to_vec();
 
     Ok(flatbuffers)
+}
+
+/// Serialises custom metadata for an IPC message, schema, or field.
+fn build_flatbuf_key_values<'a, 'fbb>(
+    fbb: &mut flatbuffers::FlatBufferBuilder<'fbb>,
+    pairs: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> flatbuffers::WIPOffset<
+    flatbuffers::Vector<'fbb, flatbuffers::ForwardsUOffset<fbm::KeyValue<'fbb>>>,
+> {
+    let kvs: Vec<_> = pairs
+        .into_iter()
+        .map(|(key, value)| {
+            let key = fbb.create_string(key);
+            let value = fbb.create_string(value);
+            fbm::KeyValue::create(fbb, &fbm::KeyValueArgs { key: Some(key), value: Some(value) })
+        })
+        .collect();
+    fbb.create_vector(&kvs)
 }
 
 /// Build a vector of Arrow schema `Field` objects using the message-specific
@@ -125,8 +149,8 @@ fn build_flatbuf_field<'fbb>(
     // Create empty children vector (we don't use nested types)
     let children = fbb.create_vector::<flatbuffers::WIPOffset<fbm::Field>>(&[]);
 
-    // No custom metadata
-    let custom_metadata = None;
+    let custom_metadata = (!field.metadata.is_empty())
+        .then(|| build_flatbuf_key_values(fbb, &field.metadata));
 
     // Build the type and optional dictionary encoding
     let (fb_type_type, fb_type_offset, fb_dict) = match &field.dtype {
@@ -468,23 +492,8 @@ pub(crate) fn build_flatbuf_recordbatch(
     );
     // Attach the supplied key/value pairs as Arrow custom_metadata on the
     // message envelope.
-    let custom_metadata = match custom_metadata {
-        None => None,
-        Some(pairs) => {
-            let kvs: Vec<_> = pairs
-                .iter()
-                .map(|(key, value)| {
-                    let key = fbb.create_string(key);
-                    let value = fbb.create_string(value);
-                    fbm::KeyValue::create(
-                        fbb,
-                        &fbm::KeyValueArgs { key: Some(key), value: Some(value) },
-                    )
-                })
-                .collect();
-            Some(fbb.create_vector(&kvs))
-        }
-    };
+    let custom_metadata = custom_metadata
+        .map(|pairs| build_flatbuf_key_values(fbb, pairs.iter().map(|(key, value)| (key, value))));
     let meta = fbm::Message::create(
         fbb,
         &fbm::MessageArgs {

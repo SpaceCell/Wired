@@ -160,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn categorical_column_reads_back_as_utf8_strings() {
+    fn categorical_column_round_trips() {
         // Regression: the reader's DictionaryPageHeader inner parser used
         // to consume raw i32 values without the Thrift type/id prefixes
         // the writer emits. That left the cursor 3 bytes shy of the
@@ -169,13 +169,12 @@ mod tests {
         // `parse_dictionary_values` to ask for ~50 MB and fail with
         // `UnexpectedEof`. This test exercises the round-trip end-to-end.
         //
-        // Parquet has no dictionary type, so the categorical column is a
-        // UTF8 string column with dictionary-encoded pages and reads back
-        // as strings.
+        // Verify that ARROW:schema restores the categorical type for a
+        // dictionary-encoded Parquet string column.
         use crate::models::readers::parquet::load_parquet_table;
         use crate::models::writers::parquet::write_parquet_table;
         use minarrow::{
-            Array, ArrowType, Bitmask, Buffer, CategoricalArray, Field, FieldArray, MaskedArray,
+            Array, ArrowType, Bitmask, Buffer, CategoricalArray, Field, FieldArray,
             TextArray, Vec64, ffi::arrow_dtype::CategoricalIndexType,
         };
         use std::sync::Arc;
@@ -215,7 +214,7 @@ mod tests {
         let dict_col = FieldArray::new(
             Field {
                 name: "category".into(),
-                dtype,
+                dtype: dtype.clone(),
                 nullable: true,
                 metadata: Default::default(),
             },
@@ -236,15 +235,14 @@ mod tests {
             .expect("categorical column must round-trip via Parquet");
         assert_eq!(got.n_rows, n_rows);
         assert_eq!(got.cols.len(), 1);
-        assert_eq!(got.cols[0].field.dtype, ArrowType::String);
-        match &got.cols[0].array {
-            Array::TextArray(TextArray::String32(strings)) => {
-                let expected: Vec<Option<&str>> =
-                    (0..n_rows).map(|i| Some(["red", "green", "blue"][i % 3])).collect();
-                assert_eq!((0..n_rows).map(|i| strings.get(i)).collect::<Vec<_>>(), expected);
-            }
-            other => panic!("expected a String column, got {other:?}"),
-        }
+        assert_eq!(got.cols[0].field.dtype, dtype);
+        assert_eq!(got.cols[0].array.arrow_type(), dtype);
+        let expected: Vec<Option<&str>> =
+            (0..n_rows).map(|i| Some(["red", "green", "blue"][i % 3])).collect();
+        assert_eq!(
+            (0..n_rows).map(|i| got.cols[0].array.get_str(i)).collect::<Vec<_>>(),
+            expected
+        );
 
         let _ = std::fs::remove_file(&path);
     }

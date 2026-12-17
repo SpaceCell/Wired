@@ -14,10 +14,12 @@ mod parquet_writer_integration_tests {
             writers::parquet::{PARQUET_PAGE_CHUNK_SIZE, write_parquet_table},
         },
     };
+    use minarrow::ffi::arrow_dtype::CategoricalIndexType;
     use minarrow::{
-        Array, ArrowType, Bitmask, Field, FieldArray, IntegerArray, MaskedArray, NumericArray,
-        StringArray, Table, vec64,
+        Array, ArrowType, Bitmask, CategoricalArray, Field, FieldArray, IntegerArray, MaskedArray,
+        NumericArray, StringArray, Table, TextArray, vec64,
     };
+    use std::collections::BTreeMap;
     use std::io::{Cursor, Seek, SeekFrom};
 
     fn roundtrip_table(table: &Table, compression: Option<Compression>) -> Table {
@@ -266,5 +268,118 @@ mod parquet_writer_integration_tests {
         } else {
             panic!("Expected Int32 column");
         }
+    }
+
+    #[test]
+    fn write_and_read_field_metadata() {
+        let metadata = BTreeMap::from([("units".to_string(), "USD".to_string())]);
+        let table = Table::new(
+            "tbl".to_string(),
+            Some(vec![
+                FieldArray::new(
+                    Field::new("price", ArrowType::Int64, false, Some(metadata.clone())),
+                    Array::from_int64(IntegerArray::from_slice(&[10i64, 20])),
+                ),
+                FieldArray::new(
+                    Field::new("qty", ArrowType::Int64, false, None),
+                    Array::from_int64(IntegerArray::from_slice(&[1i64, 2])),
+                ),
+            ]),
+        );
+        let out = roundtrip_table(&table, None);
+        assert_eq!(out.cols[0].field.metadata, metadata);
+        assert!(out.cols[1].field.metadata.is_empty());
+    }
+
+    #[cfg(feature = "table_metadata")]
+    #[test]
+    fn write_and_read_table_metadata() {
+        let metadata = BTreeMap::from([
+            ("metric_id".to_string(), "trade_vwap".to_string()),
+            ("metric_version".to_string(), "3".to_string()),
+        ]);
+        let table = Table::new_with_metadata(
+            "tbl".to_string(),
+            Some(vec![FieldArray::new(
+                Field::new("n", ArrowType::Int32, false, None),
+                Array::from_int32(IntegerArray::from_slice(&[1i32, 2, 3])),
+            )]),
+            metadata.clone(),
+        );
+        let out = roundtrip_table(&table, None);
+        assert_eq!(out.metadata(), &metadata);
+    }
+
+    #[test]
+    fn write_and_read_categorical_restores_categorical_type() {
+        let values = vec!["foo", "bar", "foo", "baz", "bar"];
+        let null_mask = Bitmask::from_bools(&[true, true, false, true, true]);
+        let cat = CategoricalArray::<u32>::from_vec(values, Some(null_mask));
+        let table = Table::new(
+            "tbl".to_string(),
+            Some(vec![FieldArray::new(
+                Field::new("cat", ArrowType::Dictionary(CategoricalIndexType::UInt32), true, None),
+                Array::from_categorical32(cat),
+            )]),
+        );
+        let out = roundtrip_table(&table, None);
+        let col = &out.cols[0];
+        assert_eq!(col.field.dtype, ArrowType::Dictionary(CategoricalIndexType::UInt32));
+        let Array::TextArray(TextArray::Categorical32(a)) = &col.array else {
+            panic!("expected a Categorical32 column, got {:?}", col.array);
+        };
+        let observed: Vec<Option<&str>> = a.iter_str_opt().collect();
+        assert_eq!(observed, vec![Some("foo"), Some("bar"), None, Some("baz"), Some("bar")]);
+    }
+
+    #[cfg(feature = "default_categorical_8")]
+    #[test]
+    fn write_and_read_categorical8_keeps_index_width() {
+        let cat = CategoricalArray::<u8>::from_vec(vec!["x", "y", "x"], None);
+        let table = Table::new(
+            "tbl".to_string(),
+            Some(vec![FieldArray::new(
+                Field::new("cat", ArrowType::Dictionary(CategoricalIndexType::UInt8), false, None),
+                Array::from_categorical8(cat),
+            )]),
+        );
+        let out = roundtrip_table(&table, None);
+        let Array::TextArray(TextArray::Categorical8(a)) = &out.cols[0].array else {
+            panic!("expected a Categorical8 column, got {:?}", out.cols[0].array);
+        };
+        assert_eq!(a.iter_str().collect::<Vec<_>>(), vec!["x", "y", "x"]);
+    }
+
+    #[cfg(feature = "datetime")]
+    #[test]
+    fn write_and_read_timestamp_restores_time_zone() {
+        use minarrow::{DatetimeArray, Dt, TimeUnit};
+
+        let zoned = Dt::Timestamp(TimeUnit::Nanoseconds, Some("America/New_York".to_string()));
+        let local = Dt::Timestamp(TimeUnit::Microseconds, None);
+        let table = Table::new(
+            "tbl".to_string(),
+            Some(vec![
+                FieldArray::new(
+                    Field::new("zoned", ArrowType::DateTime(zoned.clone()), false, None),
+                    Array::from_datetime_i64(DatetimeArray::from_slice(
+                        &[1_700_000_000_000_000_000i64, 1_700_000_001_000_000_000],
+                        zoned.clone(),
+                    )),
+                ),
+                FieldArray::new(
+                    Field::new("local", ArrowType::DateTime(local.clone()), false, None),
+                    Array::from_datetime_i64(DatetimeArray::from_slice(&[5i64, 6], local.clone())),
+                ),
+            ]),
+        );
+        let out = roundtrip_table(&table, None);
+        assert_eq!(out.cols[0].field.dtype, ArrowType::DateTime(zoned.clone()));
+        assert_eq!(out.cols[0].array.arrow_type(), ArrowType::DateTime(zoned));
+        assert_eq!(out.cols[1].field.dtype, ArrowType::DateTime(local));
+        let Array::TemporalArray(minarrow::TemporalArray::Datetime64(a)) = &out.cols[0].array else {
+            panic!("expected a Datetime64 column, got {:?}", out.cols[0].array);
+        };
+        assert_eq!(a.data.as_slice(), &[1_700_000_000_000_000_000i64, 1_700_000_001_000_000_000]);
     }
 }

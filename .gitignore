@@ -30,6 +30,7 @@ target
 # Pyarrow roundtrip testing
 rust/pyarrow-roundtrip/*.arrow
 rust/pyarrow-roundtrip/*.stream
+rust/pyarrow-roundtrip/lightstream_*.parquet
 rust/pyarrow-roundtrip/__pycache__/
 rust/pyarrow-roundtrip/.venv/
 # python pytest suite

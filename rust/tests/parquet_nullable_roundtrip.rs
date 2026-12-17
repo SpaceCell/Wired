@@ -4,17 +4,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Parquet write-then-read over every supported column type with nulls.
+//! Round-trip tests for nullable Parquet columns across data page boundaries.
 //!
-//! Each column spans several data pages with nulls placed on both sides of
-//! every page boundary, so the value sections hold non-null entries only
-//! and the reader has to scatter them back against the definition levels
-//! page by page.
+//! The fixtures place nulls on both sides of each page boundary to verify
+//! row alignment after decoding definition levels.
 //!
-//! The types that come back are the ones the Parquet schema names, which
-//! is not always the Arrow type that went in: categoricals are UTF8
-//! strings, Date64 is a DATE day count, seconds become milliseconds, and
-//! TIME columns take the storage width their unit requires.
+//! The `ARROW:schema` footer entry preserves categorical types, `Date64`,
+//! and second-resolution time and timestamp types. Parquet stores `Date64`
+//! as whole days, which truncates sub-day precision. Arrow time types use
+//! 32 bits for seconds and milliseconds and 64 bits for finer units.
 
 #[cfg(feature = "parquet")]
 mod parquet_nullable_roundtrip_tests {
@@ -449,31 +447,56 @@ mod parquet_nullable_roundtrip_tests {
             other => panic!("string: {other:?}"),
         }
 
-        // A categorical column is a UTF8 string column in Parquet, so it
-        // reads back as one.
-        assert_eq!(col(out, "category").field.dtype, ArrowType::String);
-        match &col(out, "category").array {
-            Array::TextArray(TextArray::String32(a)) => assert_eq!(
-                (0..N_ROWS).map(|i| a.get(i).map(str::to_owned)).collect::<Vec<_>>(),
-                expected(|i| category_value(i).to_owned())
-            ),
-            other => panic!("category: {other:?}"),
+        // Parquet stores categorical columns as UTF8 strings, and the
+        // `ARROW:schema` metadata restores the categorical type.
+        #[cfg(feature = "default_categorical_8")]
+        {
+            assert_eq!(
+                col(out, "category").field.dtype,
+                ArrowType::Dictionary(CategoricalIndexType::UInt8)
+            );
+            match &col(out, "category").array {
+                Array::TextArray(TextArray::Categorical8(a)) => assert_eq!(
+                    (0..N_ROWS).map(|i| a.get(i).map(str::to_owned)).collect::<Vec<_>>(),
+                    expected(|i| category_value(i).to_owned())
+                ),
+                other => panic!("category: {other:?}"),
+            }
+        }
+        #[cfg(not(feature = "default_categorical_8"))]
+        {
+            assert_eq!(
+                col(out, "category").field.dtype,
+                ArrowType::Dictionary(CategoricalIndexType::UInt32)
+            );
+            match &col(out, "category").array {
+                Array::TextArray(TextArray::Categorical32(a)) => assert_eq!(
+                    (0..N_ROWS).map(|i| a.get(i).map(str::to_owned)).collect::<Vec<_>>(),
+                    expected(|i| category_value(i).to_owned())
+                ),
+                other => panic!("category: {other:?}"),
+            }
         }
 
         #[cfg(feature = "datetime")]
         {
             assert_temporal32(out, "date32", ArrowType::DateTime(Dt::Date32), TimeUnit::Days, date32_value);
-            // DATE stores days, so Date64 milliseconds come back as Date32.
-            assert_temporal32(out, "date64", ArrowType::DateTime(Dt::Date32), TimeUnit::Days, |i| {
-                (date64_value(i) / 86_400_000) as i32
-            });
-            // Parquet has no seconds unit, so seconds come back as milliseconds.
+            // Parquet DATE truncates Date64 to whole days.
+            assert_temporal64(
+                out,
+                "date64",
+                ArrowType::DateTime(Dt::Date64),
+                TimeUnit::Milliseconds,
+                |i| date64_value(i) / 86_400_000 * 86_400_000,
+            );
+            // Parquet has no seconds unit. Seconds are stored as milliseconds
+            // and restored on read.
             assert_temporal64(
                 out,
                 "ts_s",
-                ArrowType::DateTime(Dt::Timestamp(TimeUnit::Milliseconds, None)),
-                TimeUnit::Milliseconds,
-                |i| timestamp_value(i) * 1000,
+                ArrowType::DateTime(Dt::Timestamp(TimeUnit::Seconds, None)),
+                TimeUnit::Seconds,
+                timestamp_value,
             );
             assert_temporal64(
                 out,
@@ -496,8 +519,7 @@ mod parquet_nullable_roundtrip_tests {
                 TimeUnit::Nanoseconds,
                 timestamp_value,
             );
-            // A zoned timestamp is stored as adjusted to UTC and reads back
-            // with the UTC zone.
+            // Verify that the reader preserves the UTC time zone.
             assert_temporal64(
                 out,
                 "ts_us_utc",
@@ -535,14 +557,13 @@ mod parquet_nullable_roundtrip_tests {
                 TimeUnit::Nanoseconds,
                 time_value,
             );
-            // Parquet has no seconds unit, so Time32 seconds come back as
-            // Time32 milliseconds.
+            // Time32 seconds are stored as milliseconds and restored on read.
             assert_temporal32(
                 out,
                 "time32_s",
-                ArrowType::DateTime(Dt::Time32(TimeUnit::Milliseconds)),
-                TimeUnit::Milliseconds,
-                |i| time_value(i) as i32 * 1000,
+                ArrowType::DateTime(Dt::Time32(TimeUnit::Seconds)),
+                TimeUnit::Seconds,
+                |i| time_value(i) as i32,
             );
             // TIME(NANOS) is INT64 in Parquet, so Time32 nanoseconds widen.
             assert_temporal64(
@@ -552,13 +573,13 @@ mod parquet_nullable_roundtrip_tests {
                 TimeUnit::Nanoseconds,
                 time_value,
             );
-            // Time64 seconds scale to milliseconds and narrow to INT32.
+            // Arrow represents second-resolution time as Time32.
             assert_temporal32(
                 out,
                 "time64_s",
-                ArrowType::DateTime(Dt::Time32(TimeUnit::Milliseconds)),
-                TimeUnit::Milliseconds,
-                |i| time_value(i) as i32 * 1000,
+                ArrowType::DateTime(Dt::Time32(TimeUnit::Seconds)),
+                TimeUnit::Seconds,
+                |i| time_value(i) as i32,
             );
             assert_temporal64(
                 out,

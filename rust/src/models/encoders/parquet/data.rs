@@ -15,15 +15,18 @@
 
 // Primitive encoders
 
-use minarrow::Bitmask;
+use minarrow::{Bitmask, Integer};
 
 use crate::error::IoError;
 use crate::models::types::parquet::ParquetPhysicalType;
 
-/// Encode `i32` values using Parquet plain little-endian format, appending to `out`.
-pub fn encode_int32_plain(data: &[i32], out: &mut Vec<u8>) {
-    for v in data {
-        out.extend_from_slice(&v.to_le_bytes());
+/// Encode integer values as Parquet plain little-endian `INT32`, appending to `out`.
+///
+/// Parquet stores 8, 16 and 32-bit integers as `INT32`, and each value of
+/// type `T` is widened to `i32` as it is written.
+pub fn encode_int32_plain<T: Into<i32> + Copy>(data: &[T], out: &mut Vec<u8>) {
+    for &v in data {
+        out.extend_from_slice(&v.into().to_le_bytes());
     }
 }
 
@@ -45,22 +48,6 @@ pub fn encode_uint32_as_int32_plain(data: &[u32], out: &mut Vec<u8>) {
 pub fn encode_uint64_as_int64_plain(data: &[u64], out: &mut Vec<u8>) {
     for &v in data {
         out.extend_from_slice(&v.to_le_bytes());
-    }
-}
-
-#[cfg(feature = "extended_numeric_types")]
-/// Encode `u8` values as `u32` little-endian using Parquet plain format, appending to `out`.
-pub fn encode_uint8_as_int32_plain(data: &[u8], out: &mut Vec<u8>) {
-    for &v in data {
-        out.extend_from_slice(&(v as u32).to_le_bytes());
-    }
-}
-
-#[cfg(feature = "extended_numeric_types")]
-/// Encode `u16` values as `u32` little-endian using Parquet plain format, appending to `out`.
-pub fn encode_uint16_as_int32_plain(data: &[u16], out: &mut Vec<u8>) {
-    for &v in data {
-        out.extend_from_slice(&(v as u32).to_le_bytes());
     }
 }
 
@@ -231,22 +218,27 @@ pub fn encode_datetime64_plain(data: &[i64], out: &mut Vec<u8>) {
 
 // RLE for dictionary indices
 
-/// Encode dictionary indices using Parquet’s hybrid RLE/bit-packing format - appends to `out`.
+/// Appends dictionary indices to `out` in Parquet's hybrid RLE/bit-packing format.
 ///
-/// Pads value runs to groups of 8 for bit-packing and byte-aligns the output so readers
-/// never over-read. Returns `IoError::Format` if an index exceeds 32-bit range.
-pub fn encode_dictionary_indices_rle(indices: &[u32], out: &mut Vec<u8>) -> Result<(), IoError> {
+/// The encoder starts an RLE run when at least eight consecutive indices
+/// match and the preceding bit-packed run ends on an eight-value boundary.
+/// Only the final bit-packed run may contain padding.
+/// Returns `IoError::Format` if an index exceeds the 32-bit range.
+pub fn encode_dictionary_indices_rle<T: Integer>(indices: &[T], out: &mut Vec<u8>) -> Result<(), IoError> {
     if indices.is_empty() {
         out.push(0);
         return Ok(());
     }
 
-    // ---------- bit-width ------------------------------------------------
-    let bit_width = (32 - indices.iter().max().unwrap().leading_zeros()).max(1) as u8;
-    debug_assert!(bit_width != 0 && bit_width <= 32);
+    let max = indices.iter().map(|&v| Integer::to_usize(v)).max().unwrap_or(0);
+    let max = u32::try_from(max).map_err(|_| {
+        IoError::Format(format!("dictionary index {max} exceeds the 32-bit Parquet index range"))
+    })?;
+    // Every index is at most `max`, which fits in 32 bits.
+    let index = |v: T| Integer::to_usize(v) as u32;
+    let bit_width = (32 - max.leading_zeros()).max(1) as u8;
     out.push(bit_width);
 
-    // ---------- helpers --------------------------------------------------
     #[inline]
     fn write_uleb128(mut v: u64, o: &mut Vec<u8>) {
         loop {
@@ -260,66 +252,51 @@ pub fn encode_dictionary_indices_rle(indices: &[u32], out: &mut Vec<u8>) -> Resu
         }
     }
 
-    let bytes_per_val = bit_width.div_ceil(8) as usize;
+    let n = indices.len();
+    // Length of the run of equal indices starting at `at`, counted up to 8.
+    let run_from = |at: usize| {
+        let first = indices[at];
+        indices[at..].iter().take(8).take_while(|&&v| v == first).count()
+    };
+    let bytes_per_value = bit_width.div_ceil(8) as usize;
     let mut i = 0;
-    while i < indices.len() {
-        // ---- find run of equal values (eligible for RLE) ---------------
-        let v = indices[i];
-        let mut run = 1usize;
-        while i + run < indices.len() && indices[i + run] == v {
-            run += 1;
-        }
-        if run >= 8 {
-            // RLE run
-            write_uleb128((run as u64) << 1, out); // LSB 0
-            for b in 0..bytes_per_val {
-                out.push((v >> (b * 8)) as u8);
+    while i < n {
+        if run_from(i) >= 8 {
+            let first = indices[i];
+            let run = indices[i..].iter().take_while(|&&v| v == first).count();
+            write_uleb128((run as u64) << 1, out);
+            let value = index(first);
+            for byte in 0..bytes_per_value {
+                out.push((value >> (byte * 8)) as u8);
             }
             i += run;
             continue;
         }
 
-        // ---- bit-packed segment ----------------------------------------
+        // The bit-packed run extends to the next group boundary where an RLE
+        // run starts, or to the end of the indices.
         let start = i;
-        let mut n = 0usize;
-        while i + n < indices.len() {
-            // break if next values form another ≥8 RLE run
-            if n >= 8 {
-                let val = indices[i + n];
-                let mut look = 1usize;
-                while i + n + look < indices.len() && indices[i + n + look] == val {
-                    look += 1;
-                    if look == 8 {
-                        break;
-                    }
-                }
-                if look == 8 {
-                    break;
-                }
-            }
-            n += 1;
+        let mut end = i + 1;
+        while end < n && !((end - start) % 8 == 0 && run_from(end) >= 8) {
+            end += 1;
         }
-        // pad to 8-value multiple
-        let padded = n.div_ceil(8) * 8;
-        let groups = padded / 8;
-        write_uleb128(((groups as u64) << 1) | 1, out); // LSB 1
+        let groups = (end - start).div_ceil(8);
+        write_uleb128(((groups as u64) << 1) | 1, out);
 
-        // Bit-pack the run LSB-first with values contiguous inside each
-        // 8-value group, per the Parquet hybrid RLE/bit-packing layout.
-        // Padding values are zero and readers ignore them.
+        // Values are packed LSB-first and contiguous inside each 8-value
+        // group. Padding after the final value is zero, and readers ignore it.
         let base = out.len();
         out.resize(base + bit_width as usize * groups, 0);
-        for j in 0..n {
-            let v = indices[start + j];
+        for (j, &v) in indices[start..end].iter().enumerate() {
+            let value = index(v);
             let bit_base = j * bit_width as usize;
             for k in 0..bit_width as usize {
-                if (v >> k) & 1 != 0 {
+                if (value >> k) & 1 != 0 {
                     out[base + (bit_base + k) / 8] |= 1 << ((bit_base + k) % 8);
                 }
             }
         }
-
-        i += n;
+        i = end;
     }
 
     Ok(())
@@ -329,7 +306,7 @@ pub fn encode_dictionary_indices_rle(indices: &[u32], out: &mut Vec<u8>) -> Resu
 mod tests {
     use std::io::Read;
 
-    use minarrow::vec64;
+    use minarrow::{Vec64, vec64};
 
     use super::*;
     use crate::models::decoders::parquet::decode_dictionary_indices_rle;
@@ -531,7 +508,7 @@ mod tests {
     #[test]
     fn test_encode_dictionary_indices_rle_empty() {
         let mut buf = Vec::new();
-        encode_dictionary_indices_rle(&[], &mut buf).unwrap();
+        encode_dictionary_indices_rle::<u32>(&[], &mut buf).unwrap();
         assert_eq!(buf, &[0]);
     }
 
@@ -578,7 +555,7 @@ mod tests {
         let indices: Vec<u32> = (0..19).map(|i| (i * 5) % 7).collect();
         let mut buf = Vec::new();
         encode_dictionary_indices_rle(&indices, &mut buf).unwrap();
-        let out = decode_dictionary_indices_rle(&buf, indices.len()).unwrap();
+        let out: Vec64<u32> = decode_dictionary_indices_rle(&buf, indices.len()).unwrap();
         assert_eq!(out.0.as_slice(), indices.as_slice());
     }
 
@@ -592,5 +569,44 @@ mod tests {
         encode_dictionary_indices_rle(&indices, &mut buf).unwrap();
         // should contain at least two uleb headers
         assert!(buf.len() > 0);
+    }
+
+    fn roundtrip_dict_indices(indices: &[u32]) {
+        let mut encoded = Vec::new();
+        encode_dictionary_indices_rle(indices, &mut encoded).unwrap();
+        let decoded: Vec64<u32> = decode_dictionary_indices_rle(&encoded, indices.len()).unwrap();
+        assert_eq!(decoded.as_slice(), indices);
+    }
+
+    #[test]
+    fn dict_indices_all_equal_rle() {
+        let idx = vec![7u32; 24]; // pure RLE run (≥8)
+        roundtrip_dict_indices(&idx);
+    }
+
+    #[test]
+    fn dict_indices_mixed_small() {
+        let idx = vec![0, 1, 1, 2, 3, 3, 3, 4];
+        roundtrip_dict_indices(&idx);
+    }
+
+    #[test]
+    fn dict_indices_rle_run_between_bit_packed_values() {
+        // 10 distinct values, a run of 16, then 3 more distinct values. The
+        // run starts off a group boundary, inside the bit-packed values.
+        let mut idx: Vec<u32> = (0..10).collect();
+        idx.extend(std::iter::repeat(2u32).take(16));
+        idx.extend([7, 8, 9]);
+        roundtrip_dict_indices(&idx);
+    }
+
+    #[test]
+    fn dict_indices_long_mixed_runs() {
+        let mut idx = Vec64::new();
+        // 12×5  (RLE), 10 ascending values (bit-packed), 16×2 (RLE)
+        idx.extend(std::iter::repeat(5u32).take(12));
+        idx.extend(0u32..10);
+        idx.extend(std::iter::repeat(2u32).take(16));
+        roundtrip_dict_indices(&idx);
     }
 }

@@ -195,7 +195,7 @@ fn decimal_ipc_stream_roundtrip() {
 
     let mut writer =
         TableStreamWriter::<Vec64<u8>>::new(schema.clone(), IPCMessageProtocol::Stream, None);
-    writer.write(table.clone()).unwrap();
+    writer.write(table.clone(), None).unwrap();
     writer.finish().unwrap();
 
     let mut all_bytes = Vec::new();

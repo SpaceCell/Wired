@@ -14,7 +14,7 @@
 //! and protocol-level concerns like EOS markers and file footers are
 //! handled by the writer layer in `writers/ipc/`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
 use minarrow::{ArrowType, Field, TableV};
@@ -44,6 +44,8 @@ pub struct TableEncoder<B: StreamBuffer + 'static> {
     pub compression: Option<Compression>,
     /// Arrow schema for this stream
     pub schema: Vec<Field>,
+    /// Custom metadata to include in the IPC schema message.
+    pub schema_metadata: BTreeMap<String, String>,
     /// Set of dictionary IDs already encoded
     pub written_dict_ids: HashSet<i64>,
     /// Registered dictionaries for categorical columns
@@ -67,6 +69,7 @@ impl<B: StreamBuffer> TableEncoder<B> {
             state: WriterState::Fresh,
             compression,
             schema,
+            schema_metadata: BTreeMap::new(),
             written_dict_ids: HashSet::new(),
             dictionaries: HashMap::new(),
             fbb: flatbuffers::FlatBufferBuilder::with_capacity(4096),
@@ -82,7 +85,7 @@ impl<B: StreamBuffer> TableEncoder<B> {
     /// Encode the schema as a flatbuffer metadata blob.
     /// Updates state to SchemaDone.
     pub fn encode_schema(&mut self) -> io::Result<Vec<u8>> {
-        let meta = build_flatbuf_schema(&mut self.fbb, &self.schema)?;
+        let meta = build_flatbuf_schema(&mut self.fbb, &self.schema, &self.schema_metadata)?;
         self.state = WriterState::SchemaDone;
         Ok(meta)
     }
@@ -397,7 +400,7 @@ mod tests {
             4,
         );
 
-        writer.write(tbl).unwrap();
+        writer.write(tbl, None).unwrap();
         writer.finish().unwrap();
 
         let mut buf = Vec::new();
@@ -442,7 +445,7 @@ mod tests {
             4,
         );
 
-        writer.write(tbl).unwrap();
+        writer.write(tbl, None).unwrap();
         writer.finish().unwrap();
 
         let mut buf = Vec::new();
@@ -487,7 +490,7 @@ mod tests {
             4,
         );
 
-        writer.write(tbl).unwrap();
+        writer.write(tbl, None).unwrap();
         writer.finish().unwrap();
 
         let mut buf = Vec::new();
