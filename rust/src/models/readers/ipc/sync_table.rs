@@ -44,6 +44,7 @@
 //! [`TableDecoder`]: crate::models::decoders::ipc::table_decoder::TableDecoder
 //! [`SyncTableWriter`]: crate::models::writers::ipc::sync_table::SyncTableWriter
 
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::sync::Arc;
 
@@ -143,6 +144,12 @@ where
     /// Return the decoded schema if available after first schema message.
     pub fn schema(&self) -> Option<&[Field]> {
         self.decoder.schema()
+    }
+
+    /// Returns custom schema metadata. The map is empty until the reader
+    /// decodes a schema with metadata.
+    pub fn schema_metadata(&self) -> &BTreeMap<String, String> {
+        self.decoder.schema_metadata()
     }
 
     /// Read the next `Table` from the source, or `None` on EOS.

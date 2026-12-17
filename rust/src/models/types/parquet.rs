@@ -70,6 +70,8 @@ impl ParquetPhysicalType {
 pub(crate) enum ParquetLogicalType {
     /// No logical annotation.
     NoneType,
+    /// Parquet `UNKNOWN` annotation for an all-null column.
+    Unknown,
     /// UTF-8 encoded string.
     Utf8,
     /// DATE - days since the Unix epoch, stored as INT32.
@@ -372,12 +374,16 @@ pub(crate) fn arrow_type_to_parquet(
                 "time of day counted in days has no Parquet type".into(),
             )),
         },
-        ArrowType::Null => Err(IoError::UnsupportedType(
-            "Null type is not supported".into(),
-        )),
+        // Match PyArrow's INT32/UNKNOWN representation of Arrow Null.
+        ArrowType::Null => Ok((ParquetPhysicalType::Int32, ParquetLogicalType::Unknown)),
+        // Store the count as unannotated INT64 and preserve the unit in ARROW:schema.
         #[cfg(feature = "datetime")]
-        ArrowType::DateTime(Dt::Duration32(_) | Dt::Duration64(_)) => Err(IoError::UnsupportedType(
-            "Duration has no Parquet logical type".into(),
+        ArrowType::DateTime(Dt::Duration64(_)) => {
+            Ok((ParquetPhysicalType::Int64, ParquetLogicalType::NoneType))
+        }
+        #[cfg(feature = "datetime")]
+        ArrowType::DateTime(Dt::Duration32(_)) => Err(IoError::UnsupportedType(
+            "Duration32 has no Arrow equivalent to record in the Parquet schema".into(),
         )),
         #[cfg(feature = "datetime")]
         ArrowType::DateTime(Dt::Interval(_)) => Err(IoError::UnsupportedType(
@@ -411,6 +417,7 @@ pub(crate) fn parquet_to_arrow_type(
     logical: Option<ParquetLogicalType>,
 ) -> Result<ArrowType, IoError> {
     match (physical, logical.clone()) {
+        (_, Some(ParquetLogicalType::Unknown)) => Ok(ArrowType::Null),
         (ParquetPhysicalType::Boolean, _) => Ok(ArrowType::Boolean),
 
         // Signed/unsigned INT32 and INT64 mappings
@@ -603,12 +610,11 @@ mod tests {
 
     #[cfg(feature = "datetime")]
     #[test]
-    fn duration_and_interval_have_no_parquet_type() {
+    fn duration32_and_interval_have_no_parquet_type() {
         use minarrow::enums::time_units::IntervalUnit;
 
         for dt in [
             Dt::Duration32(TimeUnit::Seconds),
-            Dt::Duration64(TimeUnit::Nanoseconds),
             Dt::Interval(IntervalUnit::DaysTime),
         ] {
             assert!(
@@ -616,6 +622,24 @@ mod tests {
                 "{dt:?} should be rejected"
             );
         }
+    }
+
+    #[cfg(feature = "datetime")]
+    #[test]
+    fn duration64_maps_to_unannotated_int64() {
+        let (phys, logical) =
+            arrow_type_to_parquet(&ArrowType::DateTime(Dt::Duration64(TimeUnit::Nanoseconds)))
+                .unwrap();
+        assert_eq!(phys, ParquetPhysicalType::Int64);
+        assert_eq!(logical, ParquetLogicalType::NoneType);
+    }
+
+    #[test]
+    fn null_maps_to_unknown_int32_and_reads_back_as_null() {
+        let (phys, logical) = arrow_type_to_parquet(&ArrowType::Null).unwrap();
+        assert_eq!(phys, ParquetPhysicalType::Int32);
+        assert_eq!(logical, ParquetLogicalType::Unknown);
+        assert_eq!(parquet_to_arrow_type(phys, Some(logical)).unwrap(), ArrowType::Null);
     }
 
     #[cfg(feature = "datetime")]

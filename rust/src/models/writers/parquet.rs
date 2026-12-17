@@ -8,27 +8,17 @@
 //!
 //! Parquet v2 writer for `minarrow::Table`.
 //!
-//! ## Overview
-//! - Writes a single-row-group Parquet file with page-chunked columns
-//! - Emits dictionary pages for categorical columns and data pages in fixed-size chunks
-//! - Computes per-page null counts (only) into parquet statistics; tracks page/block offsets in metadata
-//! - Supports `Compression::{None, Snappy, Zstd}` when enabled via features.
-//! - Supported Encodings:
-//!     * `PLAIN` for primitives and strings
-//!     * `RLE_DICTIONARY` for categoricals
-//!     * Uses RLE/bit-packing to encode definition and repetition levels
+//! Writes one row group per file to any `Write + Seek` destination.
+//! Data pages have a fixed maximum row count and include null-count statistics.
+//! The writer uses `PLAIN` encoding for ordinary columns, dictionary encoding
+//! for categorical columns, and hybrid RLE/bit-packing for levels.
 //!
-//! ## Intended use
-//! - Produce fast, straightforward, zero-dependency interoperable Parquet files directly from in-memory `Table` data
-//! - Pipe/stream or persist to disk using any `Write + Seek` sink
-//! - Avoid paying ecosystem compile-time penalty when simple read/writes are needed
+//! The `ARROW:schema` footer entry stores the Arrow schema for readers that
+//! support it. The writer represents `Null` columns as optional `INT32`
+//! columns with the `UNKNOWN` annotation and no encoded values.
 //!
-//! ## Limitations
-//! - Focused subset of the spec (no nested types, decimals, maps/lists, etc.)
-//! - One row group per file, which is sufficient for many batch/export workflows
-//!
-//! ## Alternatives
-//! - From `Minarrow`, go `.to_arrow()` and get immediate access to the official writer.
+//! Snappy and Zstd require the corresponding features. Nested types,
+//! `Duration32`, and `Interval` are unsupported.
 //!
 //! ## Example
 //! ```no_run
@@ -42,21 +32,24 @@
 //! write_parquet_table(&table, &mut file, Some(Compression::Zstd)).unwrap();
 //! ```
 
+use std::collections::BTreeMap;
 use std::io::{Seek, Write};
 
 #[cfg(feature = "datetime")]
-use minarrow::{Dt, TemporalArray};
-#[cfg(feature = "datetime")]
-use minarrow::ArrowType;
-use minarrow::{Array, NumericArray, Table, TextArray};
+use minarrow::{Dt, TemporalArray, TimeUnit};
+use minarrow::{Array, ArrowType, Field, NumericArray, Table, TextArray};
 
 use crate::compression::{Compression, compress};
-use crate::constants::{PARQUET_CREATED_BY, PARQUET_MAGIC};
+use crate::constants::{PARQUET_ARROW_SCHEMA_KEY, PARQUET_CREATED_BY, PARQUET_MAGIC};
+use crate::enums::IPCMessageProtocol;
 use crate::error::IoError;
+use crate::models::encoders::base64::encode_base64;
+use crate::models::encoders::ipc::IPCFrameEncoder;
+use crate::models::encoders::ipc::table_encoder::TableEncoder;
 #[cfg(feature = "large_string")]
 use crate::models::encoders::parquet::data::encode_large_string_plain;
 use crate::models::encoders::parquet::data::{
-    encode_bool_bitpacked, encode_float32_plain, encode_float64_plain, encode_int32_plain,
+    encode_bool_bitpacked, encode_dictionary_indices_rle, encode_float32_plain, encode_float64_plain, encode_int32_plain,
     encode_int64_plain, encode_string_plain, encode_temporal_plain,
     encode_uint32_as_int32_plain, encode_uint64_as_int64_plain,
 };
@@ -64,7 +57,9 @@ use crate::models::encoders::parquet::metadata::{
     ColumnChunkMeta, ColumnMetadata, DataPageHeaderV2, DictionaryPageHeader, FileMetaData,
     PageHeader, PageType, RowGroupMeta, SchemaElement, Statistics,
 };
+use crate::models::frames::ipc_message::IPCFrame;
 use crate::models::types::parquet::ParquetLogicalType::{self};
+use crate::traits::frame_encoder::FrameEncoder;
 use crate::models::types::parquet::{
     ParquetEncoding, ParquetPhysicalType, arrow_type_to_parquet, temporal_unit_scale,
 };
@@ -72,26 +67,14 @@ use crate::models::types::parquet::{
 // Chunk size for page splitting
 pub const PARQUET_PAGE_CHUNK_SIZE: usize = 32_768;
 
-/// Write the in-memory [`Table`] to `out` in *Parquet v2* format,
-/// supporting chunked/multi-page columns, per spec.
+/// Writes a [`Table`] to `out` in Parquet v2 format.
 ///
-/// # Support
-/// - This is a straightforward, zero-dependency parquet writer for the
-///   common use case.
-/// - One can write, and read Parquet from `Minarrow`, but reading
-///   external files with more niche encodings may not work.
-/// - Multiple data pages per column are emitted in fixed-size chunks.
-/// - Each dictionary page offset and first data page offset are stored in
-///   ColumnMetadata.
-/// - Offset is updated after every write, including page headers and page bodies.
-/// - All page-level statistics are computed for that page's chunk.
-/// - `Zstd` and `Snappy` compression options
-///   `Plain` encoding for all types, and `RLE encoding` for *categorical* types.
+/// Column metadata records the dictionary page and first data page offsets.
+/// Page statistics contain the null count for that page.
 ///
-/// # Alternatives
-/// - When using Minarrow, one can use `.to_arrow()` or `.to_polars() to
-///   bridge over FFI to `arrow-rs`, `polars_arrow`, to immediately access the
-///   full reader/writer ecosystem, at the penalty of long compile times.
+/// The `ARROW:schema` footer entry preserves Arrow types and field metadata.
+/// With `table_metadata` enabled, it also stores table metadata. The writer
+/// omits the entry if IPC cannot encode the schema.
 pub fn write_parquet_table<W: Write + Seek>(
     table: &Table,
     mut out: W,
@@ -117,11 +100,13 @@ pub fn write_parquet_table<W: Write + Seek>(
         logical_type: None,
     });
     for (i, c) in table.cols.iter().enumerate() {
-        let (physical, logical) = arrow_type_to_parquet(&c.field.dtype).unwrap();
+        let (physical, logical) = arrow_type_to_parquet(&c.field.dtype)?;
         let (precision, scale, type_length) = decimal_schema_fields(&logical, physical);
+        // Parquet requires an optional field to represent an all-null column.
+        let optional = c.field.nullable || c.field.dtype == ArrowType::Null;
         schema.push(SchemaElement {
             name: c.field.name.clone(),
-            repetition_type: if c.field.nullable { 1 } else { 0 }, // OPTIONAL / REQUIRED
+            repetition_type: if optional { 1 } else { 0 }, // OPTIONAL / REQUIRED
             type_: Some(physical),
             converted_type: logical_to_converted(&logical),
             logical_type: Some(logical),
@@ -201,6 +186,28 @@ pub fn write_parquet_table<W: Write + Seek>(
                     total_uncompressed_size += dict_uncomp;
                     total_compressed_size += dict_comp;
                 }
+                #[cfg(feature = "extended_categorical")]
+                Array::TextArray(TextArray::Categorical16(a)) => {
+                    let (dict_uncomp, dict_comp) = write_dictionary_page(
+                        &mut out,
+                        &mut offset,
+                        a.unique_values().iter().map(|s| s.as_bytes()),
+                        compression,
+                    )?;
+                    total_uncompressed_size += dict_uncomp;
+                    total_compressed_size += dict_comp;
+                }
+                #[cfg(feature = "extended_categorical")]
+                Array::TextArray(TextArray::Categorical64(a)) => {
+                    let (dict_uncomp, dict_comp) = write_dictionary_page(
+                        &mut out,
+                        &mut offset,
+                        a.unique_values().iter().map(|s| s.as_bytes()),
+                        compression,
+                    )?;
+                    total_uncompressed_size += dict_uncomp;
+                    total_compressed_size += dict_comp;
+                }
                 _ => {}
             }
             dictionary_page_offset = Some(dict_offset_before as i64);
@@ -208,22 +215,27 @@ pub fn write_parquet_table<W: Write + Seek>(
             offset = out.stream_position()? as i64;
         }
 
-        // Data page chunking
-        let n = col.len();
-        let mut start = 0;
+        // Data page chunking. A Null column uses the table's row count,
+        // because `Array::Null` does not record a length.
+        let n = if matches!(col.array, Array::Null) { n_rows } else { col.len() };
         let mut col_num_values = 0i64;
 
         let mut recorded_data_page_offset: Option<i64> = None;
 
-        while start < n {
+        // Write an empty data page to provide a valid column chunk offset.
+        for start in (0..n.max(1)).step_by(PARQUET_PAGE_CHUNK_SIZE) {
             let end = usize::min(start + PARQUET_PAGE_CHUNK_SIZE, n);
             let len = end - start;
 
-            // rep / def levels for this chunk
-            let def_levels = col.array.null_mask().map_or_else(
-                || vec![true; len],
-                |mask| (start..end).map(|i| mask.get(i)).collect(),
-            );
+            // rep / def levels for this chunk. Every row of a Null column is
+            // null.
+            let def_levels = match &col.array {
+                Array::Null => vec![false; len],
+                _ => col.array.null_mask().map_or_else(
+                    || vec![true; len],
+                    |mask| (start..end).map(|i| mask.get(i)).collect(),
+                ),
+            };
             let has_nulls = def_levels.iter().any(|&v| !v);
             let mut values_raw = Vec::new();
 
@@ -239,7 +251,7 @@ pub fn write_parquet_table<W: Write + Seek>(
                             .filter(|(_, valid)| **valid)
                             .map(|(v, _)| *v)
                             .collect();
-                        $encode(&valid, &mut values_raw)
+                        $encode(&valid[..], &mut values_raw)
                     } else {
                         $encode($data, &mut values_raw)
                     }
@@ -249,6 +261,22 @@ pub fn write_parquet_table<W: Write + Seek>(
             // encode the raw values for this slice
             match &col.array {
                 Array::NumericArray(n) => match n {
+                    #[cfg(feature = "extended_numeric_types")]
+                    NumericArray::Int8(a) => {
+                        encode_valid!(encode_int32_plain, &a.data[start..end])
+                    }
+                    #[cfg(feature = "extended_numeric_types")]
+                    NumericArray::Int16(a) => {
+                        encode_valid!(encode_int32_plain, &a.data[start..end])
+                    }
+                    #[cfg(feature = "extended_numeric_types")]
+                    NumericArray::UInt8(a) => {
+                        encode_valid!(encode_int32_plain, &a.data[start..end])
+                    }
+                    #[cfg(feature = "extended_numeric_types")]
+                    NumericArray::UInt16(a) => {
+                        encode_valid!(encode_int32_plain, &a.data[start..end])
+                    }
                     NumericArray::Int32(a) if temporal => {
                         encode_valid!(encode_temporal32, &a.data[start..end])?
                     }
@@ -343,29 +371,18 @@ pub fn write_parquet_table<W: Write + Seek>(
                 }
                 #[cfg(feature = "default_categorical_8")]
                 Array::TextArray(TextArray::Categorical8(a)) => {
-                    let idx: Vec<u32> = a.data[start..end]
-                        .iter()
-                        .zip(&def_levels)
-                        .filter(|(_, valid)| **valid)
-                        .map(|(&v, _)| v as u32)
-                        .collect();
-                    encode_dictionary_indices_rle(&idx, &mut values_raw)?
+                    encode_valid!(encode_dictionary_indices_rle, &a.data[start..end])?
                 }
-                #[cfg(all(feature = "extended_categorical", feature = "large_string"))]
+                #[cfg(feature = "extended_categorical")]
+                Array::TextArray(TextArray::Categorical16(a)) => {
+                    encode_valid!(encode_dictionary_indices_rle, &a.data[start..end])?
+                }
+                #[cfg(feature = "extended_categorical")]
                 Array::TextArray(TextArray::Categorical64(a)) => {
-                    let idx: Vec<u32> = a.data[start..end]
-                        .iter()
-                        .zip(&def_levels)
-                        .filter(|(_, valid)| **valid)
-                        .map(|(&v, _)| u32::try_from(v))
-                        .collect::<Result<_, _>>()
-                        .map_err(|_| {
-                            IoError::Format(
-                                "Categorical64 dictionary > 4 294 967 295 entries".into(),
-                            )
-                        })?;
-                    encode_dictionary_indices_rle(&idx, &mut values_raw)?;
+                    encode_valid!(encode_dictionary_indices_rle, &a.data[start..end])?
                 }
+                // A Null column has definition levels only and no value section.
+                Array::Null => {}
                 _ => return Err(IoError::UnsupportedType(format!("array {:?}", col.array))),
             }
 
@@ -440,7 +457,6 @@ pub fn write_parquet_table<W: Write + Seek>(
             col_num_values += len as i64;
             total_uncompressed_size += header_len + uncompressed_page_size as i64;
             total_compressed_size += header_len + compressed_page_size as i64;
-            start = end;
         }
 
         // column-chunk metadata
@@ -476,12 +492,36 @@ pub fn write_parquet_table<W: Write + Seek>(
         num_rows: n_rows_i64,
     });
 
+    // Store the framed IPC schema message as base64 when schema encoding succeeds.
+    let mut encoder = TableEncoder::<Vec<u8>>::new(
+        table.cols.iter().map(|col| arrow_schema_field(&col.field)).collect(),
+        IPCMessageProtocol::Stream,
+        None,
+    );
+    #[cfg(feature = "table_metadata")]
+    {
+        encoder.schema_metadata = table.metadata().clone();
+    }
+    let arrow_schema = encoder.encode_schema().and_then(|meta| {
+        let frame = IPCFrame {
+            meta: &meta,
+            body: &[],
+            protocol: IPCMessageProtocol::Stream,
+            is_first: true,
+            is_last: false,
+            footer_bytes: None,
+        };
+        IPCFrameEncoder::encode::<Vec<u8>>(&mut 0, &frame)
+    });
+
     FileMetaData {
         version: 2,
         schema,
         num_rows: n_rows_i64,
         row_groups,
-        key_value_metadata: None,
+        key_value_metadata: arrow_schema.ok().map(|(framed, _)| {
+            BTreeMap::from([(PARQUET_ARROW_SCHEMA_KEY.to_string(), encode_base64(&framed))])
+        }),
         created_by: Some(PARQUET_CREATED_BY.into()),
     }
     .write(&mut out)?;
@@ -490,6 +530,24 @@ pub fn write_parquet_table<W: Write + Seek>(
 }
 
 // Helpers
+
+/// Returns `field` with the Arrow time type of its stored Parquet column.
+///
+/// Parquet stores TIME(MILLIS) as INT32 and TIME(MICROS) and TIME(NANOS) as
+/// INT64, and the writer converts time values to that width. The recorded
+/// type therefore follows the unit: `Time32` for seconds and milliseconds,
+/// and `Time64` for microseconds and nanoseconds.
+fn arrow_schema_field(field: &Field) -> Field {
+    #[cfg(feature = "datetime")]
+    if let ArrowType::DateTime(Dt::Time32(unit) | Dt::Time64(unit)) = &field.dtype {
+        let dt = match unit {
+            TimeUnit::Seconds | TimeUnit::Milliseconds => Dt::Time32(*unit),
+            _ => Dt::Time64(*unit),
+        };
+        return Field { dtype: ArrowType::DateTime(dt), ..field.clone() };
+    }
+    field.clone()
+}
 
 /// Extract precision, scale, and type_length for decimal schema elements.
 /// Non-decimal types return `(None, None, None)`.
@@ -574,7 +632,10 @@ fn is_dictionary(arr: &Array) -> bool {
     matches!(
         arr,
         Array::TextArray(
-            TextArray::Categorical8(_) | TextArray::Categorical32(_) | TextArray::Categorical64(_)
+            TextArray::Categorical8(_)
+                | TextArray::Categorical16(_)
+                | TextArray::Categorical32(_)
+                | TextArray::Categorical64(_)
         )
     )
 }
@@ -603,6 +664,11 @@ fn is_dictionary(arr: &Array) -> bool {
 /// we fall back to emitting *one* bit-packed run (multiples of 8, padded).
 pub fn encode_levels_rle(levels: &[bool]) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
+
+    // Empty pages have no levels to encode.
+    if levels.is_empty() {
+        return out;
+    }
 
     // Check for single-value run
     if levels.iter().all(|&b| b == levels[0]) {
@@ -704,146 +770,9 @@ fn logical_to_converted(log: &ParquetLogicalType) -> Option<i32> {
     })
 }
 
-/// Write dictionary indices for an RLE_DICTIONARY data-page.
-///
-/// *   No 4-byte length prefix (dictionary index streams never have one).
-/// *   First byte is the bit-width (1-32).
-/// *   Then a sequence of RLE or bit-packed runs (hybrid format).
-///
-/// The encoder performs RLE optimisation:  
-/// every maximal run of a single value - of length ≥ 8, per spec -
-/// is emitted as an RLE run; all other regions are emitted as the
-/// shortest-possible bit-packed runs (multiples of 8 values, zero-padded).
-///
-/// On error (index wider than 32 bits) returns `IoError::Format`.
-pub fn encode_dictionary_indices_rle(indices: &[u32], out: &mut Vec<u8>) -> Result<(), IoError> {
-    if indices.is_empty() {
-        out.push(0);
-        return Ok(());
-    }
-
-    // bit-width
-    let bit_width = (32 - indices.iter().max().unwrap().leading_zeros()).max(1) as u8;
-    if bit_width > 32 {
-        return Err(IoError::Format(
-            "Dictionary index >32-bit not supported".into(),
-        ));
-    }
-    out.push(bit_width);
-
-    // helpers
-    #[inline]
-    fn write_uleb128(mut v: u64, o: &mut Vec<u8>) {
-        loop {
-            let b = (v & 0x7F) as u8;
-            v >>= 7;
-            if v == 0 {
-                o.push(b);
-                break;
-            }
-            o.push(b | 0x80);
-        }
-    }
-
-    let bytes_per_value = bit_width.div_ceil(8) as usize;
-    let n = indices.len();
-    let mut i = 0;
-
-    // main loop
-    while i < n {
-        // Detect maximal run of identical value starting at i
-        let v = indices[i];
-        let mut rle_len = 1;
-        while i + rle_len < n && indices[i + rle_len] == v {
-            rle_len += 1;
-        }
-
-        // Emit RLE run if it meets the spec threshold (≥8)
-        if rle_len >= 8 {
-            let header = (rle_len as u64) << 1; // LSB 0
-            write_uleb128(header, out); // run-header
-            for b in 0..bytes_per_value {
-                // repeated value
-                out.push((v >> (b * 8)) as u8);
-            }
-            i += rle_len;
-            continue;
-        }
-
-        // Otherwise gather a bit-packed segment up to:
-        //   - next RLE-eligible run, or
-        //   - end of data,
-        // but encode at least 8 values (spec) and a multiple of 8.
-        let bp_start = i;
-        let mut bp_len = 0usize;
-        while i + bp_len < n {
-            // stop if the upcoming region is an RLE-able run
-            if bp_len >= 8 {
-                let mut look = 1;
-                while i + bp_len + look < n && indices[i + bp_len + look] == indices[i + bp_len] {
-                    look += 1;
-                    if look >= 8 {
-                        break;
-                    }
-                }
-                if look >= 8 {
-                    break; // next RLE run begins here
-                }
-            }
-            bp_len += 1;
-        }
-        let emit_len = bp_len.div_ceil(8) * 8; // pad to /8
-        let groups = emit_len / 8;
-        let header = ((groups as u64) << 1) | 1; // LSB 1
-        write_uleb128(header, out);
-
-        // build a scratch buffer, and if there is another RLE run immediately
-        // after these bp_len values, fill the padding with that next value
-        let mut scratch = vec![0u32; emit_len];
-        scratch[..bp_len].copy_from_slice(&indices[bp_start..(bp_len + bp_start)]);
-
-        // if the next run is RLE (i + bp_len < n && future run_len >= 8),
-        // use its value to fill the padding; else fall back to zero
-        if bp_len < emit_len && bp_start + bp_len < n {
-            // peek the next value in the stream
-            let pad_val = indices[bp_start + bp_len];
-            // only use it if there really is an RLE run coming
-            let mut look = 1;
-            while bp_start + bp_len + look < n && indices[bp_start + bp_len + look] == pad_val {
-                look += 1;
-                if look >= 8 {
-                    break;
-                }
-            }
-            if look >= 8 {
-                scratch[bp_len..emit_len].fill(pad_val);
-            }
-        }
-        // Bit-pack the run LSB-first with values contiguous inside each
-        // 8-value group, per the Parquet hybrid RLE/bit-packing layout.
-        let base = out.len();
-        out.resize(base + bit_width as usize * groups, 0);
-        for (j, &v) in scratch.iter().enumerate() {
-            let bit_base = j * bit_width as usize;
-            for k in 0..bit_width as usize {
-                if (v >> k) & 1 != 0 {
-                    out[base + (bit_base + k) / 8] |= 1 << ((bit_base + k) % 8);
-                }
-            }
-        }
-        i += bp_len;
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     // encode_levels_rle
-
-    use minarrow::Vec64;
-
-    use crate::models::decoders::parquet::decode_dictionary_indices_rle;
 
     #[test]
     fn levels_all_true_single_rle_run() {
@@ -876,36 +805,5 @@ mod tests {
         // Expected: header 0x03 (1 group), byte = 0b00000001 = 0x01
         let buf = super::encode_levels_rle(&levels);
         assert_eq!(buf, &[0x03, 0x01]);
-    }
-
-    // decoder -> encoder roundtrip for dict rle
-
-    fn roundtrip_dict_indices(indices: &[u32]) {
-        let mut encoded = Vec::new();
-        super::encode_dictionary_indices_rle(indices, &mut encoded).unwrap();
-        let decoded = decode_dictionary_indices_rle(&encoded, indices.len()).unwrap();
-        assert_eq!(decoded.as_slice(), indices);
-    }
-
-    #[test]
-    fn dict_indices_all_equal_rle() {
-        let idx = vec![7u32; 24]; // pure RLE run (≥8)
-        roundtrip_dict_indices(&idx);
-    }
-
-    #[test]
-    fn dict_indices_mixed_small() {
-        let idx = vec![0, 1, 1, 2, 3, 3, 3, 4];
-        roundtrip_dict_indices(&idx);
-    }
-
-    #[test]
-    fn dict_indices_long_mixed_runs() {
-        let mut idx = Vec64::new();
-        // 12×5  (RLE), 10 ascending values (bit-packed), 16×2 (RLE)
-        idx.extend(std::iter::repeat(5u32).take(12));
-        idx.extend(0u32..10);
-        idx.extend(std::iter::repeat(2u32).take(16));
-        roundtrip_dict_indices(&idx);
     }
 }

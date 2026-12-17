@@ -440,11 +440,10 @@ impl SchemaElement {
             thrift_write_field_i32(&mut w, &mut last, 9, id);
         }
 
-        // [10] LogicalType - a union struct whose single set field selects
-        // the annotation. Empty structs mark STRING and DATE. TIME and
-        // TIMESTAMP carry isAdjustedToUTC and a TimeUnit union. INTEGER
-        // carries the bit width and sign. DECIMAL carries scale then
-        // precision.
+        // [10] The LogicalType union field selects the annotation.
+        // STRING, DATE, and UNKNOWN have empty payloads. TIME and TIMESTAMP
+        // store the UTC adjustment flag and time unit. INTEGER stores the
+        // bit width and signedness. DECIMAL stores scale and precision.
         if let Some(logical) = &self.logical_type
             && let Some(union_id) = logical_type_union_id(logical)
         {
@@ -515,6 +514,7 @@ fn logical_type_union_id(logical: &ParquetLogicalType) -> Option<i16> {
         | ParquetLogicalType::TimestampMicros { .. }
         | ParquetLogicalType::TimestampNanos { .. } => 8,
         ParquetLogicalType::IntType { .. } => 10,
+        ParquetLogicalType::Unknown => 11,
     })
 }
 

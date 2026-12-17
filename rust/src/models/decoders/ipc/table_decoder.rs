@@ -23,6 +23,7 @@
 //! [`SyncTableReader`](crate::models::readers::ipc::sync_table::SyncTableReader)
 //! over a blocking `std::io::Read` source.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::mem::MaybeUninit;
 
@@ -106,6 +107,8 @@ pub struct TableDecoder<B: StreamBuffer = Vec64<u8>> {
     codec: ArrowIpcCodec<B>,
     /// Arena for zero-allocation body reads.
     arena: StreamArena,
+    /// Custom metadata of the decoded schema.
+    schema_metadata: BTreeMap<String, String>,
     /// Discard region for body padding reads.
     discard: [MaybeUninit<u8>; SKIP_PAD_CHUNK],
 }
@@ -127,6 +130,7 @@ impl<B: StreamBuffer + Unpin> TableDecoder<B> {
             phase: Phase::Metadata,
             codec: ArrowIpcCodec::new(Vec::new(), protocol, None, limits),
             arena: StreamArena::new(),
+            schema_metadata: BTreeMap::new(),
             discard: [MaybeUninit::uninit(); SKIP_PAD_CHUNK],
         }
     }
@@ -135,6 +139,12 @@ impl<B: StreamBuffer + Unpin> TableDecoder<B> {
     pub fn schema(&self) -> Option<&[Field]> {
         let s = self.codec.schema();
         if s.is_empty() { None } else { Some(s) }
+    }
+
+    /// Returns custom schema metadata. The map is empty until the decoder
+    /// reads a schema with metadata.
+    pub fn schema_metadata(&self) -> &BTreeMap<String, String> {
+        &self.schema_metadata
     }
 
     /// Drains the consumed parts of the buffer
@@ -365,7 +375,8 @@ impl<B: StreamBuffer + Unpin> TableDecoder<B> {
                                         body_len,
                                     )?;
                                     this.drain_consumed(consumed);
-                                    if let IPCFrameResult::Schema = result {
+                                    if let IPCFrameResult::Schema(metadata) = result {
+                                        this.schema_metadata = metadata;
                                         this.state = BatchState::Ready;
                                     }
                                     continue;

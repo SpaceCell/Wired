@@ -176,7 +176,7 @@ impl<B: StreamBuffer + Unpin> ArrowIpcCodec<B> {
                     let body_shared = shared.slice(pos + body_range.start..pos + body_range.end);
                     match self.decode_frame(meta_bytes, body_shared, body_len)? {
                         IPCFrameResult::Batch(table) => tables.push(table),
-                        IPCFrameResult::Schema
+                        IPCFrameResult::Schema(_)
                         | IPCFrameResult::Dictionary
                         | IPCFrameResult::EndOfStream => {}
                     }

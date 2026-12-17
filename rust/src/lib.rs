@@ -168,6 +168,10 @@ pub mod models {
         /// Integer-to-decimal-ASCII formatter used by the CSV and JSON encoders.
         #[cfg(any(feature = "csv", feature = "json"))]
         mod int_ascii;
+
+        /// Base64 encoder used by the Parquet writer's `ARROW:schema` entry.
+        #[cfg(feature = "parquet")]
+        pub(crate) mod base64;
     }
 
     /// Decoders for Arrow IPC, CSV, TLV, and optionally Parquet
@@ -189,6 +193,10 @@ pub mod models {
         /// Parquet decoder (if `parquet` feature is enabled)
         #[cfg(feature = "parquet")]
         pub mod parquet;
+
+        /// Base64 decoder used by the Parquet reader's `ARROW:schema` entry.
+        #[cfg(feature = "parquet")]
+        pub(crate) mod base64;
 
         /// TLV stream decoder
         pub mod tlv;

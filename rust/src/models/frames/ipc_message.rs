@@ -14,6 +14,7 @@
 //!
 //! These are internal, low-level components used by the IPC encoders and writers.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::enums::IPCMessageProtocol;
@@ -70,8 +71,8 @@ pub enum IPCFrameHeader {
 
 /// Result of decoding a single IPC frame.
 pub enum IPCFrameResult {
-    /// Schema learned.
-    Schema,
+    /// Decoded schema frame with its custom metadata.
+    Schema(BTreeMap<String, String>),
     /// Dictionary accumulated.
     Dictionary,
     /// Record batch decoded into a Table with zero-copy column views.

@@ -13,22 +13,31 @@
 //! used internally by higher-level Table or Array readers.
 
 use crate::error::IoError;
-use minarrow::{Vec64, vec64};
+use minarrow::{Integer, Vec64, vec64};
 use std::io::Read;
 
 // ************************ Primitive decoders ************************
 
-/// Decode a plain `INT32` buffer into a `Vec64<i32>`.
-pub fn decode_int32_plain(buf: &[u8]) -> Result<Vec64<i32>, IoError> {
+/// Decode a plain `INT32` buffer into a `Vec64<T>`.
+///
+/// Parquet stores 8, 16 and 32-bit integers as `INT32`, and each value is
+/// converted to `T`, the column's integer width, as it is read. Returns
+/// `IoError::Format` for a buffer that is not a whole number of values, and
+/// for a value outside the range of `T`.
+pub fn decode_int32_plain<T: TryFrom<i32>>(buf: &[u8]) -> Result<Vec64<T>, IoError> {
     if !buf.len().is_multiple_of(4) {
         return Err(IoError::Format(
             "decode_int32_plain: buffer len % 4 != 0".into(),
         ));
     }
-    Ok(buf
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
-        .collect())
+    buf.chunks_exact(4)
+        .map(|c| {
+            let v = i32::from_le_bytes(c.try_into().unwrap());
+            T::try_from(v).map_err(|_| {
+                IoError::Format(format!("INT32 value {v} is outside the column's integer range"))
+            })
+        })
+        .collect()
 }
 
 /// Decode a plain `INT64` buffer into a `Vec64<i64>`.
@@ -52,24 +61,6 @@ pub fn decode_uint32_as_int32_plain(buf: &[u8]) -> Result<Vec64<u32>, IoError> {
     Ok(buf
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect())
-}
-
-/// Decode a plain `UINT8` buffer into a `Vec64<u8>`.
-#[cfg(feature = "extended_numeric_types")]
-pub fn decode_uint8_as_int32_plain(buf: &[u8]) -> Result<Vec64<u8>, IoError> {
-    Ok(buf.iter().copied().collect())
-}
-
-/// Decode a plain `UINT16` buffer into a `Vec64<u16>`.
-#[cfg(feature = "extended_numeric_types")]
-pub fn decode_uint16_as_int32_plain(buf: &[u8]) -> Result<Vec64<u16>, IoError> {
-    if !buf.len().is_multiple_of(2) {
-        return Err(IoError::Format("buffer len % 2 != 0".into()));
-    }
-    Ok(buf
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
         .collect())
 }
 
@@ -172,18 +163,23 @@ pub fn decode_datetime64_plain(buf: &[u8]) -> Result<Vec64<i64>, IoError> {
 
 // Dictionary indices decoder
 
-/// Decode the `RLE_DICTIONARY` index stream into a `Vec64<u32>`.
+/// Decodes `len` indices from an `RLE_DICTIONARY` stream into a `Vec64<T>`.
 ///
-/// * `len` - number of logical indices expected.
-pub fn decode_dictionary_indices_rle(buf: &[u8], len: usize) -> Result<Vec64<u32>, IoError> {
+/// Returns `IoError::Format` for malformed or truncated streams or values
+/// outside the range of `T`. The caller checks dictionary bounds.
+pub fn decode_dictionary_indices_rle<T: Integer>(buf: &[u8], len: usize) -> Result<Vec64<T>, IoError> {
     if buf.is_empty() {
         return Err(IoError::Format("empty dictionary index stream".to_owned()));
     }
+    let index = |value: u32| -> Result<T, IoError> {
+        T::try_from(value as usize).map_err(|_| {
+            IoError::Format(format!("dictionary index {value} exceeds the column's index width"))
+        })
+    };
     let bit_width = buf[0];
-    // A bit width of 0 encodes a dictionary with one entry, and every index
-    // is 0.
+    // Bit width 0 encodes index 0 for every row.
     if bit_width == 0 {
-        return Ok(vec64![0; len]);
+        return Ok(vec64![T::zero(); len]);
     }
     if !(1..=32).contains(&bit_width) {
         return Err(IoError::Format(format!("invalid bit width {bit_width}")));
@@ -222,11 +218,14 @@ pub fn decode_dictionary_indices_rle(buf: &[u8], len: usize) -> Result<Vec64<u32
             }
             let mut v_bytes = [0u8; 4];
             v_bytes[..bytes_per_val].copy_from_slice(&input[..bytes_per_val]);
-            let value = u32::from_le_bytes(v_bytes) & ((1u32 << bit_width) - 1);
+            let value = u32::from_le_bytes(v_bytes) & ((1u64 << bit_width) - 1) as u32;
             input = &input[bytes_per_val..];
 
             let needed = len - out.len();
-            out.extend(std::iter::repeat_n(value, run_len.min(needed)));
+            let take = run_len.min(needed);
+            if take > 0 {
+                out.extend(std::iter::repeat_n(index(value)?, take));
+            }
         } else {
             // --------------- Bit-packed run -----------------------------
             let groups = (header >> 1) as usize; // 1 group = 8 values
@@ -236,19 +235,18 @@ pub fn decode_dictionary_indices_rle(buf: &[u8], len: usize) -> Result<Vec64<u32
             }
             // Unpack the run LSB-first with values contiguous inside each
             // 8-value group, per the Parquet hybrid RLE/bit-packing layout.
-            let mut scratch = vec![0u32; groups * 8];
-            for (idx, slot) in scratch.iter_mut().enumerate() {
+            // Padding values past `len` in the final group are not read.
+            let needed = len - out.len();
+            for idx in 0..(groups * 8).min(needed) {
                 let bit_base = idx * bit_width as usize;
+                let mut value = 0u32;
                 for k in 0..bit_width as usize {
                     let bit = bit_base + k;
                     if (input[bit / 8] >> (bit % 8)) & 1 != 0 {
-                        *slot |= 1 << k;
+                        value |= 1 << k;
                     }
                 }
-            }
-            let needed = len - out.len();
-            for v in scratch.into_iter().take(needed) {
-                out.push(v);
+                out.push(index(value)?);
             }
             input = &input[bytes_in_run..];
         }
@@ -268,14 +266,14 @@ mod tests {
     fn test_decode_int32_plain_ok() {
         // [1, -1]
         let buf: &[u8] = &[1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
-        let v = decode_int32_plain(buf).unwrap();
+        let v = decode_int32_plain::<i32>(buf).unwrap();
         assert_eq!(v.0, vec![1, -1]);
     }
 
     #[test]
     fn test_decode_int32_plain_err() {
         let buf = &[1, 2, 3]; // not a multiple of 4
-        let err = decode_int32_plain(buf).unwrap_err();
+        let err = decode_int32_plain::<i32>(buf).unwrap_err();
         matches!(err, IoError::Format(_));
     }
 
@@ -353,7 +351,7 @@ mod tests {
     fn test_decode_dictionary_rle_run_only() {
         // bit_width=8, header=(3<<1)=6, value=42, len=3
         let buf = &[8u8, 6, 42];
-        let out = decode_dictionary_indices_rle(buf, 3).unwrap();
+        let out = decode_dictionary_indices_rle::<u32>(buf, 3).unwrap();
         assert_eq!(out.0, vec![42, 42, 42]);
     }
 
@@ -361,7 +359,7 @@ mod tests {
     fn test_decode_dictionary_rle_partial_run() {
         // run of 5 but len=3 -> only 3 outputs
         let buf = &[8u8, 10, 7]; // header=10 (5<<1), value=7
-        let out = decode_dictionary_indices_rle(buf, 3).unwrap();
+        let out = decode_dictionary_indices_rle::<u32>(buf, 3).unwrap();
         assert_eq!(out.0, vec![7, 7, 7]);
     }
 
@@ -369,11 +367,11 @@ mod tests {
     fn test_decode_dictionary_rle_bitpacked() {
         // bit_width=1, header=(1<<1)|1=3, single group byte=0b01010101
         let buf = &[1u8, 3, 0b01010101];
-        let out = decode_dictionary_indices_rle(buf, 8).unwrap();
+        let out = decode_dictionary_indices_rle::<u32>(buf, 8).unwrap();
         assert_eq!(out.0, vec![1, 0, 1, 0, 1, 0, 1, 0]);
 
         // truncated to len=5
-        let out2 = decode_dictionary_indices_rle(buf, 5).unwrap();
+        let out2 = decode_dictionary_indices_rle::<u32>(buf, 5).unwrap();
         assert_eq!(out2.0, vec![1, 0, 1, 0, 1]);
     }
 
@@ -382,20 +380,20 @@ mod tests {
         // Parquet format spec example: bit_width=3, values 0..=7 pack to
         // 0b10001000 0b11000110 0b11111010.
         let buf = &[3u8, 3, 0b10001000, 0b11000110, 0b11111010];
-        let out = decode_dictionary_indices_rle(buf, 8).unwrap();
+        let out = decode_dictionary_indices_rle::<u32>(buf, 8).unwrap();
         assert_eq!(out.0, vec![0, 1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
     fn test_decode_dictionary_rle_invalid() {
         assert!(matches!(
-            decode_dictionary_indices_rle(&[], 1),
+            decode_dictionary_indices_rle::<u32>(&[], 1),
             Err(IoError::Format(_))
         ));
         // A bit width above 32 is outside the format.
         let buf = &[33u8, 6, 0];
         assert!(matches!(
-            decode_dictionary_indices_rle(buf, 1),
+            decode_dictionary_indices_rle::<u32>(buf, 1),
             Err(IoError::Format(_))
         ));
     }
@@ -405,11 +403,11 @@ mod tests {
         // bit_width=0 for a one-entry dictionary, header=(3<<1)=6 with a
         // zero-byte value: every index is 0.
         let buf = &[0u8, 6];
-        let out = decode_dictionary_indices_rle(buf, 3).unwrap();
+        let out = decode_dictionary_indices_rle::<u32>(buf, 3).unwrap();
         assert_eq!(out.0, vec![0, 0, 0]);
 
         // The bit width byte on its own decodes to index 0 for every value.
-        let out = decode_dictionary_indices_rle(&[0u8], 2).unwrap();
+        let out = decode_dictionary_indices_rle::<u32>(&[0u8], 2).unwrap();
         assert_eq!(out.0, vec![0, 0]);
     }
 
@@ -421,7 +419,21 @@ mod tests {
         // write into `buf` in-place
         encode_dictionary_indices_rle(&indices, &mut buf).unwrap();
         // now decode it back
-        let out = decode_dictionary_indices_rle(&buf, indices.len()).unwrap();
+        let out = decode_dictionary_indices_rle::<u32>(&buf, indices.len()).unwrap();
         assert_eq!(out.0, indices);
+    }
+
+    #[test]
+    fn test_decode_dictionary_rle_checks_index_width() {
+        // RLE run of 3 with value 42 fits u8.
+        let run = &[8u8, 6, 42];
+        assert_eq!(decode_dictionary_indices_rle::<u8>(run, 3).unwrap().0, vec![42u8; 3]);
+        // Bit-packed value 300 at bit width 9 is wider than u8.
+        let packed = &[9u8, 3, 0x2c, 0x01, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(decode_dictionary_indices_rle::<u16>(packed, 1).unwrap().0, vec![300u16]);
+        assert!(matches!(
+            decode_dictionary_indices_rle::<u8>(packed, 1),
+            Err(IoError::Format(_))
+        ));
     }
 }

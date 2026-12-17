@@ -480,8 +480,9 @@ pub(crate) fn decode_ipc_frame(
 
     match af_msg.header_type() {
         fb::MessageHeader::Schema => {
-            *fields = handle_schema_header(&af_msg, dicts, limits)?;
-            Ok(IPCFrameResult::Schema)
+            let metadata;
+            (*fields, metadata) = handle_schema_header(&af_msg, dicts, limits)?;
+            Ok(IPCFrameResult::Schema(metadata))
         }
         fb::MessageHeader::DictionaryBatch => {
             let db = af_msg.header_as_dictionary_batch().ok_or_else(|| {
@@ -555,7 +556,7 @@ pub(crate) fn decode_ipc_payload<B: StreamBuffer>(
 
                 match af_msg.header_type() {
                     fb::MessageHeader::Schema => {
-                        *fields = handle_schema_header(&af_msg, dicts, limits)?;
+                        (*fields, _) = handle_schema_header(&af_msg, dicts, limits)?;
                     }
                     fb::MessageHeader::DictionaryBatch => {
                         let db = af_msg.header_as_dictionary_batch().ok_or_else(|| {
