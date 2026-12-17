@@ -128,7 +128,7 @@ async fn write_stream(tables: &[Table], path: &Path) -> Result<(), Box<dyn std::
     let schema: Vec<Field> = tables[0].schema().iter().map(|f| (**f).clone()).collect();
     let mut writer = TableStreamWriter::<Vec64<u8>>::new(schema, IPCMessageProtocol::Stream, None);
     for table in tables {
-        writer.write(table.clone())?;
+        writer.write(table.clone(), None)?;
     }
     writer.finish()?;
 

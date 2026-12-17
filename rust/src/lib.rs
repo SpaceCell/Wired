@@ -57,7 +57,7 @@
 //! let mut writer =
 //!     TableWriter::from_schema(file, table.schema(), IPCMessageProtocol::File)?;
 //!
-//! writer.write_table(table).await?;
+//! writer.write_table(table, None).await?;
 //! writer.finish().await?;
 //! # Ok(())
 //! # }

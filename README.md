@@ -44,9 +44,12 @@ See the [Python README](python/README.md) and [Rust README](rust/README.md) for 
 use lightstream::models::writers::tcp::TcpTableWriter;
 
 let mut writer = TcpTableWriter::connect("127.0.0.1:9000", schema, None).await?;
-writer.write_table(batch_1).await?;
+writer.write_table(batch_1, None).await?;
 writer.finish().await?;
 ```
+
+The second argument to `write_table` sets custom metadata on the Arrow IPC
+record batch message. Pass `None` to omit it.
 
 **Receive Tables**
 

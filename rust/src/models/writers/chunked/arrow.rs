@@ -114,7 +114,7 @@ impl ChunkedTableWriter for ChunkedArrowWriter {
         let file = StorageWriter::create(path)?;
         let mut writer: SyncTableWriter<_> =
             SyncTableWriter::new(file, schema, IPCMessageProtocol::File, None);
-        writer.write_table(table.clone())?;
+        writer.write_table(table.clone(), None)?;
         writer.finish()?;
         Ok(())
     }

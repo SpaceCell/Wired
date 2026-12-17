@@ -94,15 +94,22 @@ where
 
     /// Encode a table or table view and write its frames to the destination.
     ///
+    /// Pass `Some(pairs)` to attach custom metadata to the Arrow IPC record
+    /// batch message. Pass `None` to omit custom metadata.
+    ///
     /// Returns an error once [`Self::finish`] has been called.
-    pub fn write_table(&mut self, table: impl Into<TableV>) -> io::Result<()> {
+    pub fn write_table(
+        &mut self,
+        table: impl Into<TableV>,
+        metadata: Option<&[(String, String)]>,
+    ) -> io::Result<()> {
         if self.finished {
             return Err(io::Error::other("sink already finished"));
         }
         let view: TableV = table.into();
         self.clear_encode_buf();
         self.codec
-            .encode_stream_batch(&view, &mut self.encode_buf, 0, None)?;
+            .encode_stream_batch(&view, &mut self.encode_buf, 0, metadata)?;
         self.destination.write_all(self.encode_buf.as_ref())
     }
 
@@ -157,7 +164,7 @@ mod tests {
         let table = test_table();
         let mut sink: SyncTableSink<_> = SyncTableSink::new(Vec::new(), schema_of(&table), None);
         for _ in 0..n_tables {
-            sink.write_table(table.clone()).unwrap();
+            sink.write_table(table.clone(), None).unwrap();
         }
         sink.finish().unwrap();
         sink.destination
@@ -192,10 +199,10 @@ mod tests {
     fn writes_reuse_the_pooled_encode_buffer() {
         let table = test_table();
         let mut sink: SyncTableSink<_> = SyncTableSink::new(Vec::new(), schema_of(&table), None);
-        sink.write_table(table.clone()).unwrap();
+        sink.write_table(table.clone(), None).unwrap();
         let pooled = sink.encode_buf.as_ref().as_ptr();
         for _ in 0..3 {
-            sink.write_table(table.clone()).unwrap();
+            sink.write_table(table.clone(), None).unwrap();
             assert_eq!(sink.encode_buf.as_ref().as_ptr(), pooled);
         }
     }
@@ -204,10 +211,10 @@ mod tests {
     fn write_after_finish_is_an_error() {
         let table = test_table();
         let mut sink: SyncTableSink<_> = SyncTableSink::new(Vec::new(), schema_of(&table), None);
-        sink.write_table(table.clone()).unwrap();
+        sink.write_table(table.clone(), None).unwrap();
         sink.finish().unwrap();
         let written = sink.destination.len();
-        assert!(sink.write_table(table).is_err());
+        assert!(sink.write_table(table, None).is_err());
         assert_eq!(sink.destination.len(), written);
     }
 }

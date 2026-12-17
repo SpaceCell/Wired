@@ -71,7 +71,7 @@ async fn write_to_file(table: &Table) -> NamedTempFile {
         .collect();
     let file = File::create(temp.path()).await.unwrap();
     let mut writer = TableWriter::new(file, schema, IPCMessageProtocol::File, None).unwrap();
-    writer.write_table(table.clone()).await.unwrap();
+    writer.write_table(table.clone(), None).await.unwrap();
     writer.finish().await.unwrap();
     temp
 }

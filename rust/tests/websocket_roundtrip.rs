@@ -154,7 +154,7 @@ async fn test_ws_single_table_roundtrip() {
             3,
             vec!["red".to_string(), "green".to_string(), "blue".to_string()],
         );
-        writer.write_table(write_table).await.unwrap();
+        writer.write_table(write_table, None).await.unwrap();
         writer.finish().await.unwrap();
     });
 
@@ -189,9 +189,9 @@ async fn test_ws_multi_table_roundtrip() {
             3,
             vec!["red".to_string(), "green".to_string(), "blue".to_string()],
         );
-        writer.write_table(write_table.clone()).await.unwrap();
-        writer.write_table(write_table.clone()).await.unwrap();
-        writer.write_table(write_table).await.unwrap();
+        writer.write_table(write_table.clone(), None).await.unwrap();
+        writer.write_table(write_table.clone(), None).await.unwrap();
+        writer.write_table(write_table, None).await.unwrap();
         writer.finish().await.unwrap();
     });
 
@@ -228,8 +228,8 @@ async fn test_ws_stream_trait() {
             3,
             vec!["red".to_string(), "green".to_string(), "blue".to_string()],
         );
-        writer.write_table(write_table.clone()).await.unwrap();
-        writer.write_table(write_table).await.unwrap();
+        writer.write_table(write_table.clone(), None).await.unwrap();
+        writer.write_table(write_table, None).await.unwrap();
         writer.finish().await.unwrap();
     });
 
@@ -268,8 +268,8 @@ async fn test_ws_read_to_super_table() {
             3,
             vec!["red".to_string(), "green".to_string(), "blue".to_string()],
         );
-        writer.write_table(write_table.clone()).await.unwrap();
-        writer.write_table(write_table).await.unwrap();
+        writer.write_table(write_table.clone(), None).await.unwrap();
+        writer.write_table(write_table, None).await.unwrap();
         writer.finish().await.unwrap();
     });
 

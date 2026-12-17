@@ -42,7 +42,7 @@ async fn serve() -> io::Result<()> {
 
     loop {
         let mut writer = UdsTableWriter::accept(&listener, schema.clone(), None).await?;
-        writer.write_table(table.clone()).await?;
+        writer.write_table(table.clone(), None).await?;
         writer.finish().await?;
     }
 }

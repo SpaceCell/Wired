@@ -68,9 +68,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut writer = TcpTableWriter::connect(addr, schema, None).await?;
     println!("Client connected to {}", addr);
 
-    writer.write_table(make_table("batch_1", 5)).await?;
-    writer.write_table(make_table("batch_2", 3)).await?;
-    writer.write_table(make_table("batch_3", 7)).await?;
+    writer.write_table(make_table("batch_1", 5), None).await?;
+    writer.write_table(make_table("batch_2", 3), None).await?;
+    writer.write_table(make_table("batch_3", 7), None).await?;
     writer.finish().await?;
 
     server.await?;

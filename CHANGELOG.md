@@ -23,9 +23,13 @@ Notable changes are recorded from 0.5.0 onward.
 - `StdinTableReader` reads CSV and NDJSON from stdin in addition to Arrow IPC, via `csv`, `ndjson` and `for_format`. Text decoding runs on a dedicated thread.
 - `StdoutTableWriter` writes CSV and NDJSON to stdout in addition to Arrow IPC, via `csv`, `ndjson` and `for_format`. 
 - The Python binding reads CSV and writes CSV and NDJSON over `stdio:` through these types.
+- Under the `table_metadata` feature, Arrow IPC readers place each record batch message's custom metadata on the decoded table's metadata.
 
 ### Breaking Changes
 
+- Arrow IPC `write_table` methods, `TableStreamWriter::write` and
+  `TableEncoder::encode_record_batch` now take a `metadata` argument of type
+  `Option<&[(String, String)]>` for custom metadata on the record batch message.
 - The accept functions of the transports with a request path return that path before the connection's halves, for example `/prices`: `WebSocketTransport::accept` and `accept_tls`, `SyncWebSocketTransport::accept`, `HttpTransport::accept` and `accept_tls`, and `WebTransport::accept`. The `Transport` trait implementations still return the halves only, because the trait covers transports without a request path.
 - Renamed `TableStreamDecoder` to `TableDecoder`. Decoding is now synchronous, with readers responsible for I/O. `TableDecoder::new` no longer accepts a source. Readers fill `spare_uninit`, commit bytes with `advance` and call `decode_next`, which returns `TableDecodeResult`.
 - Moved the `Stream` implementation and `read_keyed` from the decoder to `TableReader`, which owns the `AsyncRead` source.

@@ -99,10 +99,15 @@ where
     }
 
     /// Write a single table to the sink and flush all output.
-    pub async fn write_table(&mut self, table: impl Into<TableV> + Send) -> io::Result<()> {
-        SinkExt::send(&mut self.sink, table.into()).await?;
-        SinkExt::flush(&mut self.sink).await?;
-        Ok(())
+    ///
+    /// Pass `Some(pairs)` to attach custom metadata to the Arrow IPC record
+    /// batch message. Pass `None` to omit custom metadata.
+    pub async fn write_table(
+        &mut self,
+        table: impl Into<TableV> + Send,
+        metadata: Option<&[(String, String)]>,
+    ) -> io::Result<()> {
+        self.sink.write_frame(table.into(), metadata).await
     }
 
     /// Write all tables from an iterator to the sink and flush/close.
@@ -166,7 +171,7 @@ pub async fn write_table_to_file(
             writer.register_dictionary(col_idx as i64, values);
         }
     }
-    writer.write_table(table.clone()).await?;
+    writer.write_table(table.clone(), None).await?;
     // Finishing writes the file footer and completes an object upload.
     writer.finish().await?;
     Ok(())

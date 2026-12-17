@@ -54,7 +54,7 @@ async fn test_tcp_parallel_roundtrip() {
         .await
         .unwrap();
     for i in 0..TABLES {
-        writer.write_table(make_marked_table(i)).await.unwrap();
+        writer.write_table(make_marked_table(i), None).await.unwrap();
     }
     writer.finish().await.unwrap();
 
@@ -88,7 +88,7 @@ async fn test_tcp_parallel_ordering_and_round_robin() {
         .await
         .unwrap();
     for i in 0..TABLES {
-        writer.write_table(make_marked_table(i)).await.unwrap();
+        writer.write_table(make_marked_table(i), None).await.unwrap();
     }
     writer.finish().await.unwrap();
 
@@ -138,7 +138,7 @@ async fn test_tcp_parallel_ordered_uneven_streams() {
             .await
             .unwrap();
     for i in 0..TABLES {
-        writer.write_table(make_marked_table(i)).await.unwrap();
+        writer.write_table(make_marked_table(i), None).await.unwrap();
     }
     writer.finish().await.unwrap();
 

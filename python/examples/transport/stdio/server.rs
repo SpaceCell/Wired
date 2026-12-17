@@ -23,7 +23,7 @@ use tokio::runtime::Runtime;
 async fn serve() -> io::Result<()> {
     let table = datagen::get_table();
     let mut writer = StdoutTableWriter::new(datagen::schema(&table), None)?;
-    writer.write_table(table).await?;
+    writer.write_table(table, None).await?;
     writer.finish().await
 }
 

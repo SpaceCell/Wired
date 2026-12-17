@@ -42,7 +42,7 @@ async fn serve() -> io::Result<()> {
     loop {
         let (_recv, send) = QuicTransport::accept(&listener).await?;
         let mut writer = QuicTableWriter::new(send, schema.clone(), None)?;
-        writer.write_table(table.clone()).await?;
+        writer.write_table(table.clone(), None).await?;
         writer.finish().await?;
     }
 }

@@ -263,7 +263,7 @@ fn bench_lightstream_arrow_tcp(
                     for _ in 0..n {
                         for view in write_table.get_views_for_target_batch_size(MAX_BATCH_SIZE).slices
                         {
-                            writer.write_table(view).await.unwrap();
+                            writer.write_table(view, None).await.unwrap();
                         }
                     }
                     writer.finish().await.unwrap();
@@ -515,7 +515,7 @@ fn bench_lightstream_arrow_tcp_parallel(
                 // where Flight's encoder slices its own sends.
                 for _ in 0..iters * streams as u64 {
                     for view in table.get_views_for_target_batch_size(MAX_BATCH_SIZE).slices {
-                        writer.write_table(view).await.unwrap();
+                        writer.write_table(view, None).await.unwrap();
                     }
                 }
                 writer.finish().await.unwrap();
@@ -681,7 +681,7 @@ fn bench_lightstream_arrow_http2_parallel(
                 // where Flight's encoder slices its own sends.
                 for _ in 0..iters * streams as u64 {
                     for view in table.get_views_for_target_batch_size(MAX_BATCH_SIZE).slices {
-                        writer.write_table(view).await.unwrap();
+                        writer.write_table(view, None).await.unwrap();
                     }
                 }
                 writer.finish().await.unwrap();
@@ -792,7 +792,7 @@ fn bench_lightstream_arrow_quic_parallel(
                 // where Flight's encoder slices its own sends.
                 for _ in 0..iters * streams as u64 {
                     for view in table.get_views_for_target_batch_size(MAX_BATCH_SIZE).slices {
-                        writer.write_table(view).await.unwrap();
+                        writer.write_table(view, None).await.unwrap();
                     }
                 }
                 writer.finish().await.unwrap();

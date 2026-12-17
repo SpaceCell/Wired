@@ -227,7 +227,7 @@ mod tests {
         let mut buf = Vec::new();
         let mut writer = SyncTableWriter::<_, Vec64<u8>>::new(&mut buf, schema, protocol, None);
         for table in tables {
-            writer.write_table(table.clone()).unwrap();
+            writer.write_table(table.clone(), None).unwrap();
         }
         writer.finish().unwrap();
         drop(writer);

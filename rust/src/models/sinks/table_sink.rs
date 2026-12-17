@@ -128,9 +128,21 @@ where
         } else if let Some(writer) = &mut self.file_writer {
             // The File protocol routes through the frame-by-frame writer that
             // tracks footer blocks.
-            writer.write(view)?;
+            writer.write(view, custom_metadata)?;
         }
         Ok(())
+    }
+
+    /// Drain pending frames, encode the table with optional record batch
+    /// metadata, and flush the destination.
+    pub(crate) async fn write_frame(
+        &mut self,
+        view: TableV,
+        custom_metadata: Option<&[(String, String)]>,
+    ) -> io::Result<()> {
+        std::future::poll_fn(|cx| Pin::new(&mut *self).poll_ready(cx)).await?;
+        self.encode_frame(view, custom_metadata)?;
+        std::future::poll_fn(|cx| Pin::new(&mut *self).poll_flush(cx)).await
     }
 }
 
