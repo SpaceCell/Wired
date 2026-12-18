@@ -33,7 +33,7 @@ use std::io::{self, BufRead};
 use std::sync::Arc;
 
 use minarrow::structs::dictionary::CategoryManagerT;
-use minarrow::{Consolidate, Field, Table};
+use minarrow::{Consolidate, Field, SuperTable, Table};
 
 use crate::models::decoders::ipc::parser::schema_dictionaries;
 use crate::models::decoders::json::row_decoder::JsonRowDecoder;
@@ -97,19 +97,14 @@ pub fn decode_json_slice(input: &mut [u8], options: &JsonDecodeOptions) -> io::R
         .as_ref()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "schema is required"))?;
 
-    // All ranges build on the same dictionaries, which gives the range
-    // tables one code space before consolidation.
-    let dictionaries = schema_dictionaries(schema);
-    let dictionaries = dictionaries.as_slice();
-
     let n_threads = choose_array_thread_count(input.len());
     if n_threads <= 1 {
-        return decode_array_buffer(input, schema, dictionaries, options);
+        return decode_array_buffer(input, schema, options);
     }
 
     let ranges = find_array_split_ranges(input, n_threads);
     if ranges.len() <= 1 {
-        return decode_array_buffer(input, schema, dictionaries, options);
+        return decode_array_buffer(input, schema, options);
     }
 
     let tables = std::thread::scope(|s| -> io::Result<Vec<Table>> {
@@ -126,7 +121,7 @@ pub fn decode_json_slice(input: &mut [u8], options: &JsonDecodeOptions) -> io::R
                     buf.push(b'[');
                     buf.extend_from_slice(bytes);
                     buf.push(b']');
-                    decode_array_buffer(&mut buf, schema, dictionaries, options)
+                    decode_array_buffer(&mut buf, schema, options)
                 })
             })
             .collect();
@@ -145,22 +140,25 @@ pub fn decode_json_slice(input: &mut [u8], options: &JsonDecodeOptions) -> io::R
         Ok(out)
     })?;
 
-    Ok(tables.consolidate())
+    // Each range decodes on its own dictionaries, avoiding lock contention
+    // on a dictionary shared across threads. `SuperTable::from_batches` then
+    // merges each categorical column into the first range's dictionary,
+    // remapping codes where needed, before consolidation.
+    Ok(SuperTable::from_batches(tables.into_iter().map(Arc::new).collect(), None).consolidate())
 }
 
 /// Parse a complete `[...]` JSON array document into one Table.
-/// Allocates its own simd-json decoder, builders, and field map.
-/// Categorical columns build on `dictionaries`.
+/// Allocates its own simd-json decoder, builders, field map and
+/// dictionaries.
 fn decode_array_buffer(
     input: &mut [u8],
     schema: &[Field],
-    dictionaries: &[Option<CategoryManagerT>],
     options: &JsonDecodeOptions,
 ) -> io::Result<Table> {
     let mut decoder = TapeDecoder::new();
     let mut builders = make_builders(
         schema,
-        dictionaries,
+        &schema_dictionaries(schema),
         estimate_rows_array(input),
         options.string_bytes_per_row,
     )?;
@@ -306,14 +304,9 @@ pub fn decode_ndjson_slice(input: &[u8], options: &JsonDecodeOptions) -> io::Res
         .as_ref()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "schema is required"))?;
 
-    // All ranges build on the same dictionaries, which gives the range
-    // tables one code space before consolidation.
-    let dictionaries = schema_dictionaries(schema);
-    let dictionaries = dictionaries.as_slice();
-
     let n_threads = choose_ndjson_thread_count(input.len(), options.max_chunk_bytes);
     if n_threads <= 1 {
-        return decode_ndjson_range(input, schema, dictionaries, options);
+        return decode_ndjson_range(input, schema, options);
     }
 
     let boundaries = split_ndjson_at_newlines(input, n_threads);
@@ -324,13 +317,13 @@ pub fn decode_ndjson_slice(input: &[u8], options: &JsonDecodeOptions) -> io::Res
         .collect();
 
     if chunks.len() <= 1 {
-        return decode_ndjson_range(input, schema, dictionaries, options);
+        return decode_ndjson_range(input, schema, options);
     }
 
     let tables = std::thread::scope(|s| -> io::Result<Vec<Table>> {
         let handles: Vec<_> = chunks
             .iter()
-            .map(|chunk| s.spawn(move || decode_ndjson_range(chunk, schema, dictionaries, options)))
+            .map(|chunk| s.spawn(move || decode_ndjson_range(chunk, schema, options)))
             .collect();
         let mut out = Vec::with_capacity(handles.len());
         for h in handles {
@@ -347,22 +340,30 @@ pub fn decode_ndjson_slice(input: &[u8], options: &JsonDecodeOptions) -> io::Res
         Ok(out)
     })?;
 
-    Ok(tables.consolidate())
+    // Each range decodes on its own dictionaries, avoiding lock contention
+    // on a dictionary shared across threads. `SuperTable::from_batches` then
+    // merges each categorical column into the first range's dictionary,
+    // remapping codes where needed, before consolidation.
+    Ok(SuperTable::from_batches(tables.into_iter().map(Arc::new).collect(), None).consolidate())
 }
 
 /// Parse a single newline-aligned byte range into one Table. Caller
 /// guarantees the range starts at a record boundary and ends after a
 /// newline (or at end-of-input). Allocates its own simd-json decoder,
-/// builders, and chunk buffer; safe to invoke from a worker thread.
-/// Categorical columns build on `dictionaries`.
+/// builders, dictionaries and chunk buffer; safe to invoke from a worker
+/// thread.
 fn decode_ndjson_range(
     input: &[u8],
     schema: &[Field],
-    dictionaries: &[Option<CategoryManagerT>],
     options: &JsonDecodeOptions,
 ) -> io::Result<Table> {
     let mut decoder = TapeDecoder::new();
-    let mut builders = make_builders(schema, dictionaries, 0, options.string_bytes_per_row)?;
+    let mut builders = make_builders(
+        schema,
+        &schema_dictionaries(schema),
+        0,
+        options.string_bytes_per_row,
+    )?;
     let field_map = make_field_map(schema);
 
     let mut chunk: Vec<u8> = Vec::with_capacity(options.max_chunk_bytes);
