@@ -75,8 +75,8 @@ impl<R: Read> CsvReader<BufReader<R>> {
 impl<R: BufRead> CsvReader<R> {
     /// Create from any BufRead (file, slice, etc.)
     pub fn from_reader(reader: R, options: CsvDecodeOptions, batch_size: usize) -> Self {
-        // A declared schema initialises empty dictionaries here. An inferred
-        // schema installs the first batch's dictionaries in `next_batch`.
+        // Any declared schema initialises empty dictionaries here. Inferred
+        // ones install the first batch's dictionaries in `next_batch`.
         let dictionaries = schema_dictionaries(options.schema.as_deref().unwrap_or(&[]));
         CsvReader {
             reader,
