@@ -15,16 +15,21 @@
 //! the hot path. `push_null` lazily materialises the mask in the
 //! `MaskedArray` default implementation when the column is non-nullable
 //! but a null shows up at runtime.
+//!
+//! Categorical columns are constructed through
+//! `CategoricalArray::new_existing_dict` on the column's shared dictionary,
+//! keeping the codes of every batch a reader emits in one code space.
 
 use std::sync::Arc;
 
 use minarrow::ffi::arrow_dtype::CategoricalIndexType;
 #[cfg(feature = "datetime")]
 use minarrow::ffi::arrow_dtype::Dt;
+use minarrow::structs::dictionary::CategoryManagerT;
 use minarrow::traits::masked_array::MaskedArray;
 use minarrow::{
-    Array, ArrowType, BooleanArray, CategoricalArray, Field, FieldArray, FloatArray, IntegerArray,
-    NumericArray, StringArray, TextArray,
+    Array, ArrowType, Bitmask, BooleanArray, CategoricalArray, Field, FieldArray, FloatArray,
+    IntegerArray, NumericArray, StringArray, TextArray, Vec64,
 };
 
 /// Strategy for handling a JSON value whose type does not match the schema.
@@ -81,8 +86,13 @@ impl ColumnBuilder {
     /// String / LargeString columns at `n_rows * string_bytes_per_row`
     /// up front; tune this for long-string columns to avoid growth
     /// reallocations during the decode.
+    ///
+    /// Categorical fields build on `dictionary`, the column's shared
+    /// dictionary, and return `InvalidInput` when it is `None` or of a
+    /// different index type. Other fields ignore it.
     pub fn for_field(
         field: &Field,
+        dictionary: Option<&CategoryManagerT>,
         n_rows: usize,
         string_bytes_per_row: usize,
     ) -> std::io::Result<Self> {
@@ -116,23 +126,55 @@ impl ColumnBuilder {
                 n_rows * string_bytes_per_row,
                 nullable,
             )),
-            ArrowType::Dictionary(idx_ty) => match idx_ty {
-                CategoricalIndexType::UInt32 => ColumnBuilder::Categorical32(
-                    CategoricalArray::<u32>::with_capacity(n_rows, None, nullable),
-                ),
-                #[cfg(feature = "default_categorical_8")]
-                CategoricalIndexType::UInt8 => ColumnBuilder::Categorical8(
-                    CategoricalArray::<u8>::with_capacity(n_rows, None, nullable),
-                ),
-                #[cfg(feature = "extended_categorical")]
-                CategoricalIndexType::UInt16 => ColumnBuilder::Categorical16(
-                    CategoricalArray::<u16>::with_capacity(n_rows, None, nullable),
-                ),
-                #[cfg(feature = "extended_categorical")]
-                CategoricalIndexType::UInt64 => ColumnBuilder::Categorical64(
-                    CategoricalArray::<u64>::with_capacity(n_rows, None, nullable),
-                ),
-            },
+            ArrowType::Dictionary(idx_ty) => {
+                // Builders share the column's dictionary, keeping every
+                // batch's codes in one code space.
+                let mask = || {
+                    nullable.then(|| Bitmask::new(Vec64::with_capacity(n_rows.div_ceil(8)), 0))
+                };
+                match (idx_ty, dictionary) {
+                    (CategoricalIndexType::UInt32, Some(CategoryManagerT::U32(d))) => {
+                        ColumnBuilder::Categorical32(CategoricalArray::new_existing_dict(
+                            Vec64::with_capacity(n_rows),
+                            d.clone(),
+                            mask(),
+                        ))
+                    }
+                    #[cfg(feature = "default_categorical_8")]
+                    (CategoricalIndexType::UInt8, Some(CategoryManagerT::U8(d))) => {
+                        ColumnBuilder::Categorical8(CategoricalArray::new_existing_dict(
+                            Vec64::with_capacity(n_rows),
+                            d.clone(),
+                            mask(),
+                        ))
+                    }
+                    #[cfg(feature = "extended_categorical")]
+                    (CategoricalIndexType::UInt16, Some(CategoryManagerT::U16(d))) => {
+                        ColumnBuilder::Categorical16(CategoricalArray::new_existing_dict(
+                            Vec64::with_capacity(n_rows),
+                            d.clone(),
+                            mask(),
+                        ))
+                    }
+                    #[cfg(feature = "extended_categorical")]
+                    (CategoricalIndexType::UInt64, Some(CategoryManagerT::U64(d))) => {
+                        ColumnBuilder::Categorical64(CategoricalArray::new_existing_dict(
+                            Vec64::with_capacity(n_rows),
+                            d.clone(),
+                            mask(),
+                        ))
+                    }
+                    _ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "categorical column '{}' does not have a dictionary of index type {:?}",
+                                field.name, idx_ty
+                            ),
+                        ));
+                    }
+                }
+            }
             #[cfg(feature = "datetime")]
             ArrowType::DateTime(Dt::Date32) => ColumnBuilder::Date32(
                 minarrow::DatetimeArray::with_capacity(n_rows, nullable, Dt::Date32),
@@ -357,7 +399,7 @@ mod tests {
     #[test]
     fn int32_no_nulls_roundtrip() {
         let mut b =
-            ColumnBuilder::for_field(&Field::new("x", ArrowType::Int32, false, None), 4, 16)
+            ColumnBuilder::for_field(&Field::new("x", ArrowType::Int32, false, None), None, 4, 16)
                 .unwrap();
         if let ColumnBuilder::Int32(a) = &mut b {
             a.push(1);
@@ -380,7 +422,7 @@ mod tests {
 
     #[test]
     fn int32_with_nulls_lazy_mask() {
-        let mut b = ColumnBuilder::for_field(&Field::new("x", ArrowType::Int32, true, None), 4, 16)
+        let mut b = ColumnBuilder::for_field(&Field::new("x", ArrowType::Int32, true, None), None, 4, 16)
             .unwrap();
         if let ColumnBuilder::Int32(a) = &mut b {
             a.push(1);
@@ -407,7 +449,7 @@ mod tests {
     #[test]
     fn string_offsets_lockstep() {
         let mut b =
-            ColumnBuilder::for_field(&Field::new("s", ArrowType::String, true, None), 4, 16)
+            ColumnBuilder::for_field(&Field::new("s", ArrowType::String, true, None), None, 4, 16)
                 .unwrap();
         if let ColumnBuilder::String32(a) = &mut b {
             a.push_str("hello");
@@ -431,7 +473,7 @@ mod tests {
     #[test]
     fn boolean_bit_packed() {
         let mut b =
-            ColumnBuilder::for_field(&Field::new("flag", ArrowType::Boolean, false, None), 8, 16)
+            ColumnBuilder::for_field(&Field::new("flag", ArrowType::Boolean, false, None), None, 8, 16)
                 .unwrap();
         if let ColumnBuilder::Boolean(a) = &mut b {
             for v in [true, false, true, true, false, false, true, false] {
@@ -457,6 +499,8 @@ mod tests {
     #[cfg(feature = "default_categorical_8")]
     #[test]
     fn categorical_dedup_via_push_str() {
+        use minarrow::Dictionary;
+
         let mut b = ColumnBuilder::for_field(
             &Field::new(
                 "c",
@@ -464,6 +508,7 @@ mod tests {
                 false,
                 None,
             ),
+            Some(&CategoryManagerT::U8(Dictionary::new())),
             6,
             16,
         )

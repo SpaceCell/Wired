@@ -26,15 +26,19 @@
 //! - See [`CsvDecodeOptions`] for configurable delimiter, quoting, header handling, and schema control.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{self, BufRead, Cursor};
 use std::sync::Arc;
 
 use minarrow::ffi::arrow_dtype::CategoricalIndexType;
+use minarrow::structs::dictionary::CategoryManagerT;
+use minarrow::traits::type_unions::Integer;
 use minarrow::{
-    Array, ArrowType, Bitmask, Buffer, Field, FieldArray, FloatArray, IntegerArray, NumericArray,
-    Table, TextArray, Vec64, vec64,
+    Array, ArrowType, Bitmask, Buffer, CategoricalArray, Dictionary, Field, FieldArray,
+    FloatArray, IntegerArray, NumericArray, Table, TextArray, Vec64, vec64,
 };
+
+use crate::models::decoders::ipc::parser::schema_dictionaries;
 
 /// Options for CSV decoding.
 #[derive(Debug, Clone)]
@@ -146,6 +150,21 @@ pub fn decode_csv<R: BufRead>(mut reader: R, options: &CsvDecodeOptions) -> io::
 /// already have the CSV in memory (e.g. from `mmap` or
 /// `read_to_end`).
 pub fn decode_csv_bytes(buf: &[u8], options: &CsvDecodeOptions) -> io::Result<Table> {
+    decode_csv_bytes_shared(buf, options, None)
+}
+
+/// Decode an in-memory CSV byte slice into a Table, building categorical
+/// columns on `dictionaries`.
+///
+/// `dictionaries` is paired with the schema in field order. Readers pass
+/// their own dictionaries, which keeps the codes of every batch in one code
+/// space. `None` creates empty dictionaries for this call from the declared
+/// or inferred schema.
+pub(crate) fn decode_csv_bytes_shared(
+    buf: &[u8],
+    options: &CsvDecodeOptions,
+    dictionaries: Option<&[Option<CategoryManagerT>]>,
+) -> io::Result<Table> {
     let CsvDecodeOptions {
         delimiter,
         ref nulls,
@@ -403,6 +422,15 @@ pub fn decode_csv_bytes(buf: &[u8], options: &CsvDecodeOptions) -> io::Result<Ta
             .collect()
     };
 
+    let call_dictionaries;
+    let dictionaries = match dictionaries {
+        Some(d) => d,
+        None => {
+            call_dictionaries = schema_dictionaries(&schema);
+            call_dictionaries.as_slice()
+        }
+    };
+
     // Build each column in a single pass: extract cell bytes, unquote,
     // trim, null-check, and parse straight into the output buffer. No
     // Vec<Cow<[u8]>> intermediate, no double-walk over the data.
@@ -508,18 +536,51 @@ pub fn decode_csv_bytes(buf: &[u8], options: &CsvDecodeOptions) -> io::Result<Ta
                 &mut null_bools,
                 &mut null_count,
             )?,
-            ArrowType::Dictionary(_) => build_categorical_col_inline(
-                buf,
-                &field_starts,
-                n_cols,
-                data_row_offset,
-                col_idx,
-                n_rows,
-                quote,
-                nulls,
-                &mut null_bools,
-                &mut null_count,
-            )?,
+            ArrowType::Dictionary(idx_ty) => {
+                macro_rules! categorical_col {
+                    ($dictionary:expr) => {
+                        Arc::new(build_categorical_col_inline(
+                            buf,
+                            &field_starts,
+                            n_cols,
+                            data_row_offset,
+                            col_idx,
+                            n_rows,
+                            quote,
+                            nulls,
+                            &mut null_bools,
+                            &mut null_count,
+                            $dictionary,
+                        )?)
+                    };
+                }
+                match (idx_ty, dictionaries.get(col_idx).and_then(Option::as_ref)) {
+                    (CategoricalIndexType::UInt32, Some(CategoryManagerT::U32(d))) => {
+                        Array::TextArray(TextArray::Categorical32(categorical_col!(d)))
+                    }
+                    #[cfg(feature = "default_categorical_8")]
+                    (CategoricalIndexType::UInt8, Some(CategoryManagerT::U8(d))) => {
+                        Array::TextArray(TextArray::Categorical8(categorical_col!(d)))
+                    }
+                    #[cfg(feature = "extended_categorical")]
+                    (CategoricalIndexType::UInt16, Some(CategoryManagerT::U16(d))) => {
+                        Array::TextArray(TextArray::Categorical16(categorical_col!(d)))
+                    }
+                    #[cfg(feature = "extended_categorical")]
+                    (CategoricalIndexType::UInt64, Some(CategoryManagerT::U64(d))) => {
+                        Array::TextArray(TextArray::Categorical64(categorical_col!(d)))
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "categorical column '{}' does not have a dictionary of index type {:?}",
+                                field.name, idx_ty
+                            ),
+                        ));
+                    }
+                }
+            }
             _ => build_string_col_inline(
                 buf,
                 &field_starts,
@@ -867,9 +928,13 @@ fn build_string_col_inline(
     )))
 }
 
-#[cfg(not(feature = "default_categorical_8"))]
+/// Builds a categorical column on the column's shared dictionary.
+///
+/// Values are interned through `Dictionary::add_cat`, giving every batch
+/// built on `dictionary` one code space. Returns `InvalidData` when the
+/// dictionary is full for the index type `T`.
 #[allow(clippy::too_many_arguments)]
-fn build_categorical_col_inline(
+fn build_categorical_col_inline<T: Integer>(
     buf: &[u8],
     field_starts: &[u32],
     n_cols: usize,
@@ -880,10 +945,9 @@ fn build_categorical_col_inline(
     nulls: &[&'static str],
     null_bools: &mut [bool],
     null_count: &mut usize,
-) -> io::Result<Array> {
-    let mut uniques: Vec<String> = Vec::new();
-    let mut dict: HashMap<String, u32> = HashMap::new();
-    let mut codes: Vec64<u32> = vec64![0u32; n_rows];
+    dictionary: &Dictionary<T>,
+) -> io::Result<CategoricalArray<T>> {
+    let mut codes: Vec64<T> = Vec64::with_capacity(n_rows);
 
     for r in 0..n_rows {
         let raw = cell_raw(buf, field_starts, (r + data_row_offset) * n_cols + col_idx);
@@ -892,67 +956,19 @@ fn build_categorical_col_inline(
         if is_null_bytes(trimmed, nulls) {
             null_bools[r] = false;
             *null_count += 1;
+            codes.push(T::default());
             continue;
         }
-        let s = String::from_utf8_lossy(&unq).into_owned();
-        let code = if let Some(&idx) = dict.get(&s) {
-            idx
-        } else {
-            let idx = uniques.len() as u32;
-            dict.insert(s.clone(), idx);
-            uniques.push(s);
-            idx
-        };
-        codes[r] = code;
+        let code = dictionary
+            .add_cat(&String::from_utf8_lossy(&unq))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        codes.push(code);
     }
-    Ok(Array::TextArray(TextArray::Categorical32(
-        minarrow::CategoricalArray::new(codes, uniques.into(), Some(mask_to_bitmask(null_bools)))
-            .into(),
-    )))
-}
-
-#[cfg(feature = "default_categorical_8")]
-#[allow(clippy::too_many_arguments)]
-fn build_categorical_col_inline(
-    buf: &[u8],
-    field_starts: &[u32],
-    n_cols: usize,
-    data_row_offset: usize,
-    col_idx: usize,
-    n_rows: usize,
-    quote: u8,
-    nulls: &[&'static str],
-    null_bools: &mut [bool],
-    null_count: &mut usize,
-) -> io::Result<Array> {
-    let mut uniques: Vec<String> = Vec::new();
-    let mut dict: HashMap<String, u8> = HashMap::new();
-    let mut codes: Vec64<u8> = vec64![0u8; n_rows];
-
-    for r in 0..n_rows {
-        let raw = cell_raw(buf, field_starts, (r + data_row_offset) * n_cols + col_idx);
-        let unq = unquote(raw, quote);
-        let trimmed = trim_ascii(&unq);
-        if is_null_bytes(trimmed, nulls) {
-            null_bools[r] = false;
-            *null_count += 1;
-            continue;
-        }
-        let s = String::from_utf8_lossy(&unq).into_owned();
-        let code = if let Some(&idx) = dict.get(&s) {
-            idx
-        } else {
-            let idx = uniques.len() as u8;
-            dict.insert(s.clone(), idx);
-            uniques.push(s);
-            idx
-        };
-        codes[r] = code;
-    }
-    Ok(Array::TextArray(TextArray::Categorical8(
-        minarrow::CategoricalArray::new(codes, uniques.into(), Some(mask_to_bitmask(null_bools)))
-            .into(),
-    )))
+    Ok(CategoricalArray::new_existing_dict(
+        codes,
+        dictionary.clone(),
+        Some(mask_to_bitmask(null_bools)),
+    ))
 }
 
 #[cfg(test)]
