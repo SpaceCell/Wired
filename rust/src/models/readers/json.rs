@@ -19,8 +19,10 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 
+use minarrow::structs::dictionary::CategoryManagerT;
 use minarrow::{Field, SuperTable, Table};
 
+use crate::models::decoders::ipc::parser::schema_dictionaries;
 use crate::models::decoders::json::row_decoder::JsonRowDecoder;
 use crate::models::decoders::json::builder::ColumnBuilder;
 use crate::models::decoders::json::simd::TapeDecoder;
@@ -39,6 +41,9 @@ use crate::models::readers::object_storage::StorageReader;
 /// The reader holds reusable simd-json `Buffers` and line/chunk vectors
 /// across NDJSON batches so the steady-state path does not touch the
 /// allocator.
+///
+/// Categorical columns of every batch share one dictionary per column for
+/// the reader's lifetime, keeping their codes comparable across batches.
 pub struct JsonReader<R: BufRead> {
     reader: R,
     options: JsonDecodeOptions,
@@ -59,6 +64,8 @@ pub struct JsonReader<R: BufRead> {
     chunk: Vec<u8>,
     /// Reused line buffer for `read_until` in the NDJSON loop.
     line: Vec<u8>,
+    /// One shared dictionary per categorical column, paired with the schema's fields.
+    dictionaries: Vec<Option<CategoryManagerT>>,
 }
 
 impl JsonReader<StorageReader> {
@@ -89,6 +96,7 @@ impl<R: BufRead> JsonReader<R> {
         options: JsonDecodeOptions,
         batch_size: usize,
     ) -> Self {
+        let dictionaries = schema_dictionaries(options.schema.as_deref().unwrap_or(&[]));
         JsonReader {
             reader,
             options,
@@ -99,6 +107,7 @@ impl<R: BufRead> JsonReader<R> {
             decoder: TapeDecoder::new(),
             chunk: Vec::new(),
             line: Vec::with_capacity(4096),
+            dictionaries,
         }
     }
 }
@@ -209,8 +218,12 @@ impl<R: BufRead> JsonReader<R> {
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "schema is required"))?
             .clone();
-        let mut builders: Vec<ColumnBuilder> =
-            make_builders(&schema, 0, self.options.string_bytes_per_row)?;
+        let mut builders: Vec<ColumnBuilder> = make_builders(
+            &schema,
+            &self.dictionaries,
+            0,
+            self.options.string_bytes_per_row,
+        )?;
         let field_map = make_field_map(&schema);
         loop {
             let n = self.fill_chunk()?;
@@ -245,7 +258,12 @@ impl<R: BufRead> JsonReader<R> {
         }
         self.chunk.push(b']');
 
-        let mut builders = make_builders(&schema, line_count, self.options.string_bytes_per_row)?;
+        let mut builders = make_builders(
+            &schema,
+            &self.dictionaries,
+            line_count,
+            self.options.string_bytes_per_row,
+        )?;
         let field_map = make_field_map(&schema);
         self.decoder.decode_rows(
             self.chunk.as_mut_slice(),
@@ -284,7 +302,7 @@ impl<R: BufRead> JsonReader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minarrow::{Array, ArrowType, Field, NumericArray};
+    use minarrow::{Array, ArrowType, Field, NumericArray, TextArray};
     use std::io::BufReader;
 
     #[test]
@@ -377,5 +395,58 @@ mod tests {
         // Now actual EOF: read_until returns 0, finished flips, None.
         let b3 = reader.next_batch().unwrap();
         assert!(b3.is_none());
+    }
+
+    #[test]
+    fn reader_ndjson_batches_share_categorical_dictionary() {
+        use minarrow::Consolidate;
+        use minarrow::ffi::arrow_dtype::CategoricalIndexType;
+
+        // Values first appear in a different order in each batch, and the
+        // third batch adds a new value.
+        let labels = ["b", "a", "a", "b", "c", "a"];
+        let json: String = labels
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{{\"i\":{i},\"c\":\"{c}\"}}\n"))
+            .collect();
+        let schema = vec![
+            Field::new("i", ArrowType::Int32, false, None),
+            Field::new(
+                "c",
+                ArrowType::Dictionary(CategoricalIndexType::UInt32),
+                false,
+                None,
+            ),
+        ];
+        let mut reader = JsonReader::<BufReader<&[u8]>>::from_slice(
+            json.as_bytes(),
+            JsonFormat::Ndjson,
+            JsonDecodeOptions {
+                schema: Some(schema),
+                ..Default::default()
+            },
+            2,
+        );
+
+        let mut batches = Vec::new();
+        while let Some(batch) = reader.next_batch().unwrap() {
+            batches.push(batch);
+        }
+        assert_eq!(batches.len(), 3);
+
+        let dictionary = |batch: &Table| match &batch.cols[1].array {
+            Array::TextArray(TextArray::Categorical32(arr)) => arr.dictionary.clone(),
+            _ => panic!("wrong type"),
+        };
+        for batch in &batches {
+            assert!(dictionary(&batches[0]).shares_with(&dictionary(batch)));
+        }
+
+        let table = batches.consolidate();
+        let decoded: Vec<&str> = (0..table.n_rows)
+            .map(|row| table.cols[1].array.get_str(row).unwrap())
+            .collect();
+        assert_eq!(decoded, labels);
     }
 }

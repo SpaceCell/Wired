@@ -13,8 +13,12 @@
 //!
 //! See `CsvDecodeOptions` for configuration.
 
-use crate::models::decoders::csv::{CsvDecodeOptions, decode_csv};
+use crate::models::decoders::csv::{
+    CsvDecodeOptions, decode_csv, decode_csv_bytes, decode_csv_bytes_shared,
+};
+use crate::models::decoders::ipc::parser::schema_dictionaries;
 use crate::models::readers::object_storage::StorageReader;
+use minarrow::structs::dictionary::CategoryManagerT;
 use minarrow::{Field, SuperTable, Table};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -24,6 +28,8 @@ use std::sync::Arc;
 /// - Use `from_path`, `from_reader`, or `from_slice`.
 /// - Includes `next_batch` for chunked reading.
 /// - Supports schema inference and access.
+/// - Categorical columns of every batch share one dictionary per column for
+///   the reader's lifetime, keeping their codes comparable across batches.
 pub struct CsvReader<R: BufRead> {
     reader: R,
     options: CsvDecodeOptions,
@@ -33,6 +39,8 @@ pub struct CsvReader<R: BufRead> {
     /// reader has no unread input, which ends the current batch.
     buffer_drained: Option<fn(&R) -> bool>,
     finished: bool,
+    /// One shared dictionary per categorical column, paired with the schema's fields.
+    dictionaries: Vec<Option<CategoryManagerT>>,
 }
 
 impl CsvReader<StorageReader> {
@@ -67,6 +75,9 @@ impl<R: Read> CsvReader<BufReader<R>> {
 impl<R: BufRead> CsvReader<R> {
     /// Create from any BufRead (file, slice, etc.)
     pub fn from_reader(reader: R, options: CsvDecodeOptions, batch_size: usize) -> Self {
+        // A declared schema initialises empty dictionaries here. An inferred
+        // schema installs the first batch's dictionaries in `next_batch`.
+        let dictionaries = schema_dictionaries(options.schema.as_deref().unwrap_or(&[]));
         CsvReader {
             reader,
             options,
@@ -74,6 +85,7 @@ impl<R: BufRead> CsvReader<R> {
             batch_size,
             buffer_drained: None,
             finished: false,
+            dictionaries,
         }
     }
 
@@ -201,7 +213,19 @@ impl<R: BufRead> CsvReader<R> {
             chunk.push(b'\n');
         }
 
-        let table = decode_csv(std::io::Cursor::new(chunk), &batch_options)?;
+        let table = if self.schema.is_none() && self.options.schema.is_none() {
+            // Later batches build on the dictionaries of the batch that
+            // determined the schema.
+            let mut table = decode_csv_bytes(&chunk, &batch_options)?;
+            self.dictionaries = table
+                .cols
+                .iter_mut()
+                .map(|col| CategoryManagerT::install_from(&mut col.array))
+                .collect();
+            table
+        } else {
+            decode_csv_bytes_shared(&chunk, &batch_options, Some(&self.dictionaries))?
+        };
 
         // Capture schema after first batch
         if self.schema.is_none() {
@@ -310,5 +334,85 @@ mod tests {
         assert_eq!(fields.len(), 2);
         assert_eq!(fields[0].name, "i");
         assert_eq!(fields[1].name, "s");
+    }
+
+    // Values first appear in a different order in each batch, and the third
+    // batch adds a new value.
+    const CATEGORICAL_LABELS: [&str; 6] = ["b", "a", "a", "b", "c", "a"];
+
+    fn categorical_csv() -> Vec<u8> {
+        let mut csv = String::from("i,c\n");
+        for (i, c) in CATEGORICAL_LABELS.iter().enumerate() {
+            csv.push_str(&format!("{i},{c}\n"));
+        }
+        csv.into_bytes()
+    }
+
+    /// Reads every batch, then checks that the categorical column shares one
+    /// dictionary and that the consolidated table reads the original labels.
+    fn assert_batches_share_dictionary(mut reader: CsvReader<BufReader<&[u8]>>) {
+        use minarrow::{Array, Consolidate, TextArray};
+
+        let mut batches = Vec::new();
+        while let Some(batch) = reader.next_batch().unwrap() {
+            batches.push(batch);
+        }
+        assert_eq!(batches.len(), 3);
+
+        for batch in &batches {
+            let shared = match (&batches[0].cols[1].array, &batch.cols[1].array) {
+                (
+                    Array::TextArray(TextArray::Categorical32(first)),
+                    Array::TextArray(TextArray::Categorical32(arr)),
+                ) => first.dictionary.shares_with(&arr.dictionary),
+                #[cfg(feature = "default_categorical_8")]
+                (
+                    Array::TextArray(TextArray::Categorical8(first)),
+                    Array::TextArray(TextArray::Categorical8(arr)),
+                ) => first.dictionary.shares_with(&arr.dictionary),
+                _ => panic!("wrong type"),
+            };
+            assert!(shared);
+        }
+
+        let table = batches.consolidate();
+        let decoded: Vec<&str> = (0..table.n_rows)
+            .map(|row| table.cols[1].array.get_str(row).unwrap())
+            .collect();
+        assert_eq!(decoded, CATEGORICAL_LABELS);
+    }
+
+    #[test]
+    fn csv_reader_declared_schema_batches_share_categorical_dictionary() {
+        use minarrow::ArrowType;
+        use minarrow::ffi::arrow_dtype::CategoricalIndexType;
+
+        let csv = categorical_csv();
+        let opts = CsvDecodeOptions {
+            schema: Some(vec![
+                Field::new("i", ArrowType::Int32, false, None),
+                Field::new(
+                    "c",
+                    ArrowType::Dictionary(CategoricalIndexType::UInt32),
+                    true,
+                    None,
+                ),
+            ]),
+            ..Default::default()
+        };
+        let reader = CsvReader::<BufReader<&[u8]>>::from_slice(&csv, opts, 2);
+        assert_batches_share_dictionary(reader);
+    }
+
+    // Under `default_categorical_8` the inferred column is `Categorical8`.
+    #[test]
+    fn csv_reader_inferred_schema_batches_share_categorical_dictionary() {
+        let csv = categorical_csv();
+        let opts = CsvDecodeOptions {
+            categorical_cols: ["c".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+        let reader = CsvReader::<BufReader<&[u8]>>::from_slice(&csv, opts, 2);
+        assert_batches_share_dictionary(reader);
     }
 }

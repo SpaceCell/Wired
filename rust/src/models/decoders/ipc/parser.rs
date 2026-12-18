@@ -924,6 +924,20 @@ fn new_dictionary(idx_ty: &CategoricalIndexType) -> io::Result<CategoryManagerT>
     Ok(dictionary)
 }
 
+/// Creates one empty dictionary per categorical field, paired with `fields` in order.
+///
+/// Slots are `None` for fields that are not dictionary encoded, and for index
+/// types that are not enabled in this build.
+pub(crate) fn schema_dictionaries(fields: &[Field]) -> Vec<Option<CategoryManagerT>> {
+    fields
+        .iter()
+        .map(|field| match &field.dtype {
+            ArrowType::Dictionary(idx_ty) => new_dictionary(idx_ty).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Creates an empty dictionary with the same index type.
 fn empty_dictionary_like(dictionary: &CategoryManagerT) -> CategoryManagerT {
     match dictionary {

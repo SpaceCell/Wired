@@ -32,8 +32,10 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
 use std::sync::Arc;
 
+use minarrow::structs::dictionary::CategoryManagerT;
 use minarrow::{Consolidate, Field, Table};
 
+use crate::models::decoders::ipc::parser::schema_dictionaries;
 use crate::models::decoders::json::row_decoder::JsonRowDecoder;
 use crate::models::decoders::json::builder::{ColumnBuilder, TypeMismatchPolicy};
 use crate::models::decoders::json::simd::TapeDecoder;
@@ -95,14 +97,19 @@ pub fn decode_json_slice(input: &mut [u8], options: &JsonDecodeOptions) -> io::R
         .as_ref()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "schema is required"))?;
 
+    // All ranges build on the same dictionaries, which gives the range
+    // tables one code space before consolidation.
+    let dictionaries = schema_dictionaries(schema);
+    let dictionaries = dictionaries.as_slice();
+
     let n_threads = choose_array_thread_count(input.len());
     if n_threads <= 1 {
-        return decode_array_buffer(input, schema, options);
+        return decode_array_buffer(input, schema, dictionaries, options);
     }
 
     let ranges = find_array_split_ranges(input, n_threads);
     if ranges.len() <= 1 {
-        return decode_array_buffer(input, schema, options);
+        return decode_array_buffer(input, schema, dictionaries, options);
     }
 
     let tables = std::thread::scope(|s| -> io::Result<Vec<Table>> {
@@ -119,7 +126,7 @@ pub fn decode_json_slice(input: &mut [u8], options: &JsonDecodeOptions) -> io::R
                     buf.push(b'[');
                     buf.extend_from_slice(bytes);
                     buf.push(b']');
-                    decode_array_buffer(&mut buf, schema, options)
+                    decode_array_buffer(&mut buf, schema, dictionaries, options)
                 })
             })
             .collect();
@@ -143,14 +150,17 @@ pub fn decode_json_slice(input: &mut [u8], options: &JsonDecodeOptions) -> io::R
 
 /// Parse a complete `[...]` JSON array document into one Table.
 /// Allocates its own simd-json decoder, builders, and field map.
+/// Categorical columns build on `dictionaries`.
 fn decode_array_buffer(
     input: &mut [u8],
     schema: &[Field],
+    dictionaries: &[Option<CategoryManagerT>],
     options: &JsonDecodeOptions,
 ) -> io::Result<Table> {
     let mut decoder = TapeDecoder::new();
     let mut builders = make_builders(
         schema,
+        dictionaries,
         estimate_rows_array(input),
         options.string_bytes_per_row,
     )?;
@@ -296,9 +306,14 @@ pub fn decode_ndjson_slice(input: &[u8], options: &JsonDecodeOptions) -> io::Res
         .as_ref()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "schema is required"))?;
 
+    // All ranges build on the same dictionaries, which gives the range
+    // tables one code space before consolidation.
+    let dictionaries = schema_dictionaries(schema);
+    let dictionaries = dictionaries.as_slice();
+
     let n_threads = choose_ndjson_thread_count(input.len(), options.max_chunk_bytes);
     if n_threads <= 1 {
-        return decode_ndjson_range(input, schema, options);
+        return decode_ndjson_range(input, schema, dictionaries, options);
     }
 
     let boundaries = split_ndjson_at_newlines(input, n_threads);
@@ -309,13 +324,13 @@ pub fn decode_ndjson_slice(input: &[u8], options: &JsonDecodeOptions) -> io::Res
         .collect();
 
     if chunks.len() <= 1 {
-        return decode_ndjson_range(input, schema, options);
+        return decode_ndjson_range(input, schema, dictionaries, options);
     }
 
     let tables = std::thread::scope(|s| -> io::Result<Vec<Table>> {
         let handles: Vec<_> = chunks
             .iter()
-            .map(|chunk| s.spawn(move || decode_ndjson_range(chunk, schema, options)))
+            .map(|chunk| s.spawn(move || decode_ndjson_range(chunk, schema, dictionaries, options)))
             .collect();
         let mut out = Vec::with_capacity(handles.len());
         for h in handles {
@@ -339,13 +354,15 @@ pub fn decode_ndjson_slice(input: &[u8], options: &JsonDecodeOptions) -> io::Res
 /// guarantees the range starts at a record boundary and ends after a
 /// newline (or at end-of-input). Allocates its own simd-json decoder,
 /// builders, and chunk buffer; safe to invoke from a worker thread.
+/// Categorical columns build on `dictionaries`.
 fn decode_ndjson_range(
     input: &[u8],
     schema: &[Field],
+    dictionaries: &[Option<CategoryManagerT>],
     options: &JsonDecodeOptions,
 ) -> io::Result<Table> {
     let mut decoder = TapeDecoder::new();
-    let mut builders = make_builders(schema, 0, options.string_bytes_per_row)?;
+    let mut builders = make_builders(schema, dictionaries, 0, options.string_bytes_per_row)?;
     let field_map = make_field_map(schema);
 
     let mut chunk: Vec<u8> = Vec::with_capacity(options.max_chunk_bytes);
@@ -435,7 +452,12 @@ pub fn decode_ndjson<R: BufRead>(mut reader: R, options: &JsonDecodeOptions) -> 
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "schema is required"))?;
 
     let mut decoder = TapeDecoder::new();
-    let mut builders = make_builders(schema, 0, options.string_bytes_per_row)?;
+    let mut builders = make_builders(
+        schema,
+        &schema_dictionaries(schema),
+        0,
+        options.string_bytes_per_row,
+    )?;
     let field_map = make_field_map(schema);
 
     let mut chunk: Vec<u8> = Vec::with_capacity(options.max_chunk_bytes);
@@ -503,7 +525,12 @@ pub fn decode_ndjson_batch<R: BufRead>(
         return Ok(None);
     }
 
-    let mut builders = make_builders(schema, line_count, options.string_bytes_per_row)?;
+    let mut builders = make_builders(
+        schema,
+        &schema_dictionaries(schema),
+        line_count,
+        options.string_bytes_per_row,
+    )?;
     let field_map = make_field_map(schema);
     flush_chunk(
         &mut chunk,
@@ -573,15 +600,20 @@ pub(crate) fn make_field_map(schema: &[Field]) -> HashMap<&str, usize> {
 
 /// Build one [`ColumnBuilder`] per schema field, reserving capacity for
 /// `n_rows`. When `n_rows` is unknown, pass 0 - the builders grow on demand.
+///
+/// `dictionaries` is paired with `schema` in field order, and each
+/// categorical builder is created on its column's dictionary.
 pub(crate) fn make_builders(
     schema: &[Field],
+    dictionaries: &[Option<CategoryManagerT>],
     n_rows: usize,
     string_bytes_per_row: usize,
 ) -> io::Result<Vec<ColumnBuilder>> {
     let mut out = Vec::with_capacity(schema.len());
-    for field in schema {
+    for (i, field) in schema.iter().enumerate() {
         out.push(ColumnBuilder::for_field(
             field,
+            dictionaries.get(i).and_then(Option::as_ref),
             n_rows,
             string_bytes_per_row,
         )?);
@@ -776,5 +808,45 @@ mod tests {
         assert_eq!(b2.n_rows, 1);
         let b3 = decode_ndjson_batch(&mut reader, &opts, 2).unwrap();
         assert!(b3.is_none());
+    }
+
+    #[test]
+    fn ndjson_slice_parallel_ranges_read_categorical_labels() {
+        use minarrow::ffi::arrow_dtype::CategoricalIndexType;
+
+        // The two halves of the input contain the values in different orders.
+        // A chunk size of 256 bytes puts the input above the parallel threshold.
+        let values = ["a", "b", "c", "d", "e"];
+        let n_rows = 400;
+        let labels: Vec<&str> = (0..n_rows)
+            .map(|i| {
+                if i < n_rows / 2 {
+                    values[i % values.len()]
+                } else {
+                    values[(n_rows - i) % values.len()]
+                }
+            })
+            .collect();
+        let json: String = labels
+            .iter()
+            .map(|c| format!("{{\"c\":\"{c}\"}}\n"))
+            .collect();
+        let opts = JsonDecodeOptions {
+            schema: Some(vec![Field::new(
+                "c",
+                ArrowType::Dictionary(CategoricalIndexType::UInt32),
+                false,
+                None,
+            )]),
+            max_chunk_bytes: 256,
+            ..Default::default()
+        };
+        assert!(choose_ndjson_thread_count(json.len(), opts.max_chunk_bytes) > 1);
+
+        let tbl = decode_ndjson_slice(json.as_bytes(), &opts).unwrap();
+        let decoded: Vec<&str> = (0..tbl.n_rows)
+            .map(|row| tbl.cols[0].array.get_str(row).unwrap())
+            .collect();
+        assert_eq!(decoded, labels);
     }
 }
