@@ -54,10 +54,10 @@ pub(crate) enum RegionBytes<'a> {
     /// As `OffsetsU32` for 64-bit string offsets.
     #[cfg(feature = "large_string")]
     OffsetsU64(&'a [u64], u64),
-    /// Bit-packed bytes written shifted down by the bit offset, for
-    /// windows that start inside a byte. The final field is the output
-    /// byte count.
-    Bits(&'a [u8], u8, usize),
+    /// The bit window `[offset, offset + len)` of bit-packed bytes, for
+    /// windows that start inside a byte. The frame write produces its bytes
+    /// through [`Bitmask::window_bytes`] while copying.
+    Bits(&'a [u8], usize, usize),
 }
 
 impl RegionBytes<'_> {
@@ -68,7 +68,7 @@ impl RegionBytes<'_> {
             RegionBytes::OffsetsU32(o, _) => o.len() * size_of::<u32>(),
             #[cfg(feature = "large_string")]
             RegionBytes::OffsetsU64(o, _) => o.len() * size_of::<u64>(),
-            RegionBytes::Bits(_, _, out_len) => *out_len,
+            RegionBytes::Bits(_, _, len) => len.div_ceil(8),
         }
     }
 
@@ -94,15 +94,9 @@ impl RegionBytes<'_> {
                     out.extend_from_slice(&(v - base).to_le_bytes());
                 }
             }
-            RegionBytes::Bits(bytes, shift, out_len) => {
-                for i in 0..*out_len {
-                    let lo = bytes[i] >> shift;
-                    let hi = if i + 1 < bytes.len() {
-                        bytes[i + 1] << (8 - shift)
-                    } else {
-                        0
-                    };
-                    out.extend_from_slice(&[lo | hi]);
+            RegionBytes::Bits(bits, offset, len) => {
+                for byte in Bitmask::window_bytes(bits, *offset, *len) {
+                    out.push(byte);
                 }
             }
         }
@@ -129,16 +123,8 @@ impl RegionBytes<'_> {
                             owned.extend_from_slice(&(v - base).to_le_bytes());
                         }
                     }
-                    RegionBytes::Bits(bytes, shift, out_len) => {
-                        for i in 0..*out_len {
-                            let lo = bytes[i] >> shift;
-                            let hi = if i + 1 < bytes.len() {
-                                bytes[i + 1] << (8 - shift)
-                            } else {
-                                0
-                            };
-                            owned.push(lo | hi);
-                        }
+                    RegionBytes::Bits(bits, offset, len) => {
+                        owned.extend(Bitmask::window_bytes(bits, *offset, *len));
                     }
                 }
                 std::borrow::Cow::Owned(owned)
@@ -667,18 +653,13 @@ pub(crate) fn encode_record_batch<B: StreamBuffer + Unpin>(
 // ---------------------------------------------------------------------------
 
 /// Bit-packed bytes for the bit window `[offset, offset + len)`. Byte
-/// aligned windows write verbatim and other offsets carry the shift the
-/// frame write applies while copying.
+/// aligned windows write verbatim, and other offsets are shifted by the
+/// frame write while copying.
 fn window_bits(bits: &[u8], offset: usize, len: usize) -> RegionBytes<'_> {
-    let out_len = len.div_ceil(8);
     if offset % 8 == 0 {
-        return RegionBytes::Plain(&bits[offset / 8..offset / 8 + out_len]);
+        return RegionBytes::Plain(&bits[offset / 8..offset / 8 + len.div_ceil(8)]);
     }
-    RegionBytes::Bits(
-        &bits[offset / 8..(offset + len).div_ceil(8)],
-        (offset % 8) as u8,
-        out_len,
-    )
+    RegionBytes::Bits(bits, offset, len)
 }
 
 /// Record a null mask region for the row window into the body layout.
