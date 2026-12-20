@@ -1457,7 +1457,7 @@ pub fn decode_record_batch(
 /// This encodes the Arrow IPC wire format's per-type buffer layout:
 /// - Fixed-width types (numerics, bool, date, dictionary indices): 1 data buffer
 /// - Variable-length types (string, large string): 2 buffers (offsets + data)
-fn data_buffer_count(dtype: &ArrowType) -> usize {
+pub(crate) fn data_buffer_count(dtype: &ArrowType) -> usize {
     match dtype {
         ArrowType::String => 2,
         #[cfg(feature = "large_string")]
