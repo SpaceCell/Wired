@@ -31,7 +31,11 @@ use std::sync::Arc;
 use flatbuffers::Vector;
 use minarrow::{Field, SuperTable, Table};
 #[cfg(feature = "arena")]
-use minarrow::{AAMaker, Arena, ArenaRegion, ArrowType, Bitmask, Integer};
+use minarrow::structs::dictionary::CategoryManagerT;
+#[cfg(feature = "arena")]
+use minarrow::{AAMaker, Arena, ArenaRegion, Array, ArrowType, Bitmask, Buffer, CategoricalArray, Integer, TextArray, Vec64};
+#[cfg(all(feature = "arena", feature = "datetime"))]
+use minarrow::Dt;
 
 use crate::arrow::file::org::apache::arrow::flatbuf as fbf;
 use crate::arrow::message::org::apache::arrow::flatbuf as fbm;
@@ -423,10 +427,6 @@ impl FileTableReader {
     ) -> io::Result<()> {
         let invalid_input = |reason: String| io::Error::new(io::ErrorKind::InvalidInput, reason);
         let invalid_data = |reason: &str| io::Error::new(io::ErrorKind::InvalidData, reason.to_string());
-        let blk = self
-            .record_blocks
-            .get(idx)
-            .ok_or_else(|| invalid_input("batch idx OOB".to_string()))?;
         if regions.len() != self.schema.len() {
             return Err(invalid_input(format!(
                 "{} regions for {} schema fields",
@@ -434,9 +434,286 @@ impl FileTableReader {
                 self.schema.len()
             )));
         }
+        let (n_rows, columns) = self.batch_buffers(idx)?;
+        if rows.start > rows.end || rows.end > n_rows {
+            return Err(invalid_input(format!("rows {rows:?} outside the batch of {n_rows} rows")));
+        }
 
-        // Only the metadata is read here. The column bytes are read per
-        // buffer below.
+        let count = rows.len();
+        for ((field, region), buffers) in self.schema.iter().zip(regions).zip(&columns) {
+            // Skip columns without a region, and columns of the Null layout,
+            // which has no buffers
+            let Some(region) = region else { continue };
+            if field.dtype == ArrowType::Null {
+                continue;
+            }
+            let mask = match region {
+                AAMaker::Primitive { mask, .. }
+                | AAMaker::String { mask, .. }
+                | AAMaker::Boolean { mask, .. }
+                | AAMaker::Categorical { mask, .. }
+                | AAMaker::SharedCategorical { mask, .. } => mask,
+                #[cfg(feature = "datetime")]
+                AAMaker::Temporal { mask, .. } => mask,
+            };
+            match (buffers.null_mask, mask) {
+                (Some((offset, len)), Some(mask)) if buffers.null_count > 0 && len > 0 => {
+                    if len < n_rows.div_ceil(8) {
+                        return Err(invalid_data("null mask too short"));
+                    }
+                    self.read_bits_into(arena, mask, offset, rows.start, row_offset, count)?;
+                }
+                (Some((_, len)), None) if buffers.null_count > 0 && len > 0 => {
+                    return Err(invalid_input(format!(
+                        "column '{}' has nulls and its region has no mask",
+                        field.name
+                    )));
+                }
+                (_, Some(mask)) => {
+                    let mut bits = region_bitmask(arena, mask, row_offset + count)?;
+                    bits.set_range(row_offset, row_offset + count, true);
+                }
+                (_, None) => {}
+            }
+
+            let data = |index: usize| {
+                buffers.data.get(index).copied().ok_or_else(|| invalid_data("buffer index OOB"))
+            };
+            match (region, &field.dtype) {
+                (AAMaker::String { offsets, data: values, .. }, ArrowType::String) => {
+                    self.read_strings_into::<u32>(arena, (offsets, values), data(0)?, data(1)?, rows.start, row_offset, count)?;
+                }
+                #[cfg(feature = "large_string")]
+                (AAMaker::String { offsets, data: values, .. }, ArrowType::LargeString) => {
+                    self.read_strings_into::<u64>(arena, (offsets, values), data(0)?, data(1)?, rows.start, row_offset, count)?;
+                }
+                (AAMaker::Boolean { data: values, .. }, ArrowType::Boolean) => {
+                    let (offset, len) = data(0)?;
+                    if len < n_rows.div_ceil(8) {
+                        return Err(invalid_data("boolean buffer too short"));
+                    }
+                    self.read_bits_into(arena, values, offset, rows.start, row_offset, count)?;
+                }
+                (region, dtype) => {
+                    let values = match region {
+                        AAMaker::Primitive { data, .. } => data,
+                        #[cfg(feature = "datetime")]
+                        AAMaker::Temporal { data, .. } => data,
+                        AAMaker::Categorical { indices, .. } | AAMaker::SharedCategorical { indices, .. } => indices,
+                        _ => {
+                            return Err(invalid_input(format!(
+                                "the region of column '{}' does not match its type {dtype:?}",
+                                field.name
+                            )));
+                        }
+                    };
+                    if count == 0 {
+                        continue;
+                    }
+                    let (offset, len) = data(0)?;
+                    let width = fixed_width_of(len, n_rows, field)?;
+                    let target = arena
+                        .region_as_mut_slice::<u8>(values)
+                        .get_mut(row_offset * width..(row_offset + count) * width)
+                        .ok_or_else(|| invalid_input(format!("the region of column '{}' is too small", field.name)))?;
+                    self.source.read_at(target, offset + (rows.start * width) as u64)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a table from row ranges of columns held in several Arrow IPC
+    /// files, writing every column once into one allocation.
+    ///
+    /// `columns[j]` lists the pieces of column `j` of `fields`, in order, as
+    /// `(reader, column, rows)`, where `rows` are rows of column `column` of
+    /// the reader's record batch. Each file must hold one record batch.
+    ///
+    /// The arena is sized from the batches' metadata and from the string
+    /// offsets at the piece boundaries. Each piece is then read from the file
+    /// or object into its column's region through [`Self::read_batch_into`],
+    /// and the returned columns are zero-copy views over the arena, built
+    /// with `Table::from_arena`.
+    ///
+    /// ## Behaviour
+    /// - Columns have a null mask when their field, or any file column in
+    ///   their pieces, is nullable.
+    /// - Categorical columns share the longest dictionary among their files,
+    ///   without copying it. The other files' dictionaries must be prefixes
+    ///   of it, which keeps their codes valid.
+    /// - Returns `ErrorKind::InvalidInput` for columns with different row
+    ///   counts, pieces outside their batch, files with more than one record
+    ///   batch, and file columns that differ in type from their field.
+    #[cfg(feature = "arena")]
+    pub fn read_column_ranges(
+        name: impl Into<String>,
+        fields: &[Field],
+        columns: &[Vec<(&FileTableReader, usize, Range<usize>)>],
+    ) -> io::Result<Table> {
+        let invalid_input = |reason: String| io::Error::new(io::ErrorKind::InvalidInput, reason);
+        if fields.len() != columns.len() {
+            return Err(invalid_input(format!("{} column piece lists for {} fields", columns.len(), fields.len())));
+        }
+        let n_rows: usize = columns.first().map_or(0, |pieces| pieces.iter().map(|(_, _, rows)| rows.len()).sum());
+
+        // Read the metadata of each file's batch once per reader
+        let mut batches: Vec<BatchBuffers> = Vec::new();
+        for (reader, _, _) in columns.iter().flatten() {
+            if batches.iter().any(|batch| std::ptr::eq(batch.reader, *reader)) {
+                continue;
+            }
+            if reader.num_batches() != 1 {
+                return Err(invalid_input(format!("a file of {} record batches", reader.num_batches())));
+            }
+            let (rows, columns) = reader.batch_buffers(0)?;
+            batches.push(BatchBuffers { reader: *reader, rows, columns });
+        }
+        let batch = |reader: &FileTableReader| {
+            batches.iter().find(|batch| std::ptr::eq(batch.reader, reader)).expect("each reader's batch is read above")
+        };
+
+        // Size the regions of each column from its pieces
+        let mut entries: Vec<(usize, usize)> = Vec::new();
+        let mut planned: Vec<(PlannedRegions, bool)> = Vec::with_capacity(fields.len());
+        let mut schema: Vec<Arc<Field>> = Vec::with_capacity(fields.len());
+        for (field, pieces) in fields.iter().zip(columns) {
+            if pieces.iter().map(|(_, _, rows)| rows.len()).sum::<usize>() != n_rows {
+                return Err(invalid_input(format!("column '{}' differs in row count", field.name)));
+            }
+            let mut nullable = field.nullable;
+            for (reader, column, rows) in pieces {
+                let source = reader
+                    .schema()
+                    .get(*column)
+                    .ok_or_else(|| invalid_input(format!("a piece of '{}' reads a column the file does not hold", field.name)))?;
+                if source.dtype != field.dtype {
+                    return Err(invalid_input(format!("a file column of '{}' is of type {:?}", field.name, source.dtype)));
+                }
+                if rows.start > rows.end || rows.end > batch(reader).rows {
+                    return Err(invalid_input(format!("a piece of '{}' reads rows {rows:?} outside its batch", field.name)));
+                }
+                nullable |= source.nullable;
+            }
+            if nullable {
+                entries.push((n_rows.div_ceil(8), 1));
+            }
+            let regions = match &field.dtype {
+                ArrowType::Null => PlannedRegions::Null,
+                ArrowType::Boolean => {
+                    entries.push((n_rows.div_ceil(8), 1));
+                    PlannedRegions::Boolean
+                }
+                ArrowType::String => {
+                    let bytes = string_bytes::<u32>(pieces, &batches)?;
+                    entries.push(((n_rows + 1) * 4, 1));
+                    entries.push((bytes, 1));
+                    PlannedRegions::Strings(4, bytes)
+                }
+                #[cfg(feature = "large_string")]
+                ArrowType::LargeString => {
+                    let bytes = string_bytes::<u64>(pieces, &batches)?;
+                    entries.push(((n_rows + 1) * 8, 1));
+                    entries.push((bytes, 1));
+                    PlannedRegions::Strings(8, bytes)
+                }
+                dtype => {
+                    // Derive the width of fixed-width values from the file buffers
+                    let mut width = 0;
+                    for (reader, column, _) in pieces {
+                        let batch = batch(reader);
+                        if batch.rows > 0 {
+                            let len = batch.columns[*column].data.first().map_or(0, |(_, len)| *len);
+                            width = fixed_width_of(len, batch.rows, field)?;
+                            break;
+                        }
+                    }
+                    entries.push((n_rows * width, 1));
+                    match dtype {
+                        ArrowType::Dictionary(_) => PlannedRegions::Categorical(width, shared_dictionary(field, pieces)?),
+                        #[cfg(feature = "datetime")]
+                        ArrowType::DateTime(dt) => PlannedRegions::Temporal(width, dt.clone()),
+                        _ => PlannedRegions::Fixed(width),
+                    }
+                }
+            };
+            planned.push((regions, nullable));
+            schema.push(Arc::new(Field { nullable, ..field.clone() }));
+        }
+
+        let mut arena = Arena::with_capacity(Arena::capacity_for_regions(&entries));
+        let mut regions: Vec<Option<AAMaker>> = Vec::with_capacity(planned.len());
+        for (planned, nullable) in planned {
+            let mask = nullable.then(|| arena.reserve_slice::<u8>(n_rows.div_ceil(8)));
+            regions.push(Some(match planned {
+                PlannedRegions::Null => AAMaker::Primitive { data: ArenaRegion::EMPTY, mask: None },
+                PlannedRegions::Boolean => AAMaker::Boolean { data: arena.reserve_slice::<u8>(n_rows.div_ceil(8)), mask },
+                PlannedRegions::Strings(width, bytes) => AAMaker::String {
+                    offsets: arena.reserve_slice::<u8>((n_rows + 1) * width),
+                    data: arena.reserve_slice::<u8>(bytes),
+                    mask,
+                },
+                PlannedRegions::Fixed(width) => AAMaker::Primitive { data: arena.reserve_slice::<u8>(n_rows * width), mask },
+                #[cfg(feature = "datetime")]
+                PlannedRegions::Temporal(width, dtype) => {
+                    AAMaker::Temporal { data: arena.reserve_slice::<u8>(n_rows * width), mask, dtype }
+                }
+                PlannedRegions::Categorical(width, source) => {
+                    AAMaker::SharedCategorical { indices: arena.reserve_slice::<u8>(n_rows * width), mask, source }
+                }
+            }));
+        }
+
+        // Read each piece into its column's region after the rows already
+        // written, grouping pieces that share a file and row range into one
+        // call
+        let mut calls: Vec<(&FileTableReader, Range<usize>, usize, Vec<(usize, usize)>)> = Vec::new();
+        for (j, pieces) in columns.iter().enumerate() {
+            let mut row_offset = 0;
+            for (reader, column, rows) in pieces {
+                let call = calls.iter_mut().find(|(seen, seen_rows, seen_offset, taken)| {
+                    std::ptr::eq(*seen, *reader)
+                        && seen_rows == rows
+                        && *seen_offset == row_offset
+                        && taken.iter().all(|(_, seen_column)| seen_column != column)
+                });
+                match call {
+                    Some((_, _, _, taken)) => taken.push((j, *column)),
+                    None => calls.push((*reader, rows.clone(), row_offset, vec![(j, *column)])),
+                }
+                row_offset += rows.len();
+            }
+        }
+        for (reader, rows, row_offset, taken) in calls {
+            let mut call: Vec<Option<AAMaker>> = (0..reader.schema().len()).map(|_| None).collect();
+            for (j, column) in &taken {
+                call[*column] = regions[*j].take();
+            }
+            let read = reader.read_batch_into(0, rows, &mut arena, &call, row_offset);
+            for (j, column) in &taken {
+                regions[*j] = call[*column].take();
+            }
+            read?;
+        }
+
+        let regions: Vec<AAMaker> = regions.into_iter().flatten().collect();
+        Ok(Table::from_arena(name, &schema, arena, regions, n_rows))
+    }
+
+    /// Returns the rows of record batch `idx` and the buffers of each of its
+    /// columns, read from the batch's metadata without reading its body.
+    ///
+    /// Null mask buffers are found in the same way as `decode_record_batch`
+    /// finds them: always for nullable fields, and for other fields when the
+    /// buffer's length matches an empty or full mask. Returns
+    /// `ErrorKind::Unsupported` for compressed batches.
+    #[cfg(feature = "arena")]
+    fn batch_buffers(&self, idx: usize) -> io::Result<(usize, Vec<ColumnBuffers>)> {
+        let invalid_data = |reason: &str| io::Error::new(io::ErrorKind::InvalidData, reason.to_string());
+        let blk = self
+            .record_blocks
+            .get(idx)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "batch idx OOB"))?;
         let mut meta_buf = vec![0u8; blk.meta_bytes];
         self.source.read_at(&mut meta_buf, blk.offset as u64)?;
         let meta = Self::parse_frame_header(&meta_buf)?;
@@ -457,9 +734,6 @@ impl FileTableReader {
             return Err(invalid_data("record batch node count differs from the schema"));
         }
         let n_rows = usize::try_from(rec.length()).map_err(|_| invalid_data("negative row count"))?;
-        if rows.start > rows.end || rows.end > n_rows {
-            return Err(invalid_input(format!("rows {rows:?} outside the batch of {n_rows} rows")));
-        }
 
         let body_start = (blk.offset + blk.meta_bytes) as u64;
         let mut buffer_idx = 0usize;
@@ -477,119 +751,27 @@ impl FileTableReader {
             }
         };
 
-        let count = rows.len();
-        for (col_idx, (field, region)) in self.schema.iter().zip(regions).enumerate() {
+        let mut columns = Vec::with_capacity(self.schema.len());
+        for (col_idx, field) in self.schema.iter().enumerate() {
             // The Arrow Null layout has no buffers, including the null mask
             if field.dtype == ArrowType::Null {
+                columns.push(ColumnBuffers { null_count: 0, null_mask: None, data: Vec::new() });
                 continue;
             }
-            let null_count = nodes.get(col_idx).null_count() as usize;
-
-            // The null mask buffer, read in the same way as
-            // `decode_record_batch` reads it: always for nullable fields, and
-            // for other fields when its length matches an empty or full mask
             let null_mask = if field.nullable {
                 Some(next_buffer(&mut buffer_idx)?)
             } else {
-                let len = buffers.get(buffer_idx.min(buffers.len().saturating_sub(1))).length() as usize;
+                let next = buffer_idx.min(buffers.len().saturating_sub(1));
+                let len = buffers.get(next).length() as usize;
                 if buffer_idx < buffers.len() && (len == 0 || len == n_rows.div_ceil(8)) {
                     next_buffer(&mut buffer_idx)?;
                 }
                 None
             };
-            // Skip columns without a region, stepping past their buffers
-            let Some(region) = region else {
-                buffer_idx += data_buffer_count(&field.dtype);
-                continue;
-            };
-            let mask = match region {
-                AAMaker::Primitive { mask, .. }
-                | AAMaker::String { mask, .. }
-                | AAMaker::Boolean { mask, .. }
-                | AAMaker::Categorical { mask, .. } => mask,
-                #[cfg(feature = "datetime")]
-                AAMaker::Temporal { mask, .. } => mask,
-                #[allow(unreachable_patterns)]
-                _ => {
-                    return Err(invalid_input(format!(
-                        "the region of column '{}' is not a region this reader writes",
-                        field.name
-                    )));
-                }
-            };
-            match (null_mask, mask) {
-                (Some((offset, len)), Some(mask)) if null_count > 0 && len > 0 => {
-                    if len < n_rows.div_ceil(8) {
-                        return Err(invalid_data("null mask too short"));
-                    }
-                    self.read_bits_into(arena, mask, offset, rows.start, row_offset, count)?;
-                }
-                (Some((_, len)), None) if null_count > 0 && len > 0 => {
-                    return Err(invalid_input(format!(
-                        "column '{}' has nulls and its region has no mask",
-                        field.name
-                    )));
-                }
-                (_, Some(mask)) => {
-                    let mut bits = region_bitmask(arena, mask, row_offset + count)?;
-                    bits.set_range(row_offset, row_offset + count, true);
-                }
-                (_, None) => {}
-            }
-
-            match (region, &field.dtype) {
-                (AAMaker::String { offsets, data, .. }, ArrowType::String) => {
-                    let offsets_at = next_buffer(&mut buffer_idx)?;
-                    let data_at = next_buffer(&mut buffer_idx)?;
-                    self.read_strings_into::<u32>(arena, (offsets, data), offsets_at, data_at, rows.start, row_offset, count)?;
-                }
-                #[cfg(feature = "large_string")]
-                (AAMaker::String { offsets, data, .. }, ArrowType::LargeString) => {
-                    let offsets_at = next_buffer(&mut buffer_idx)?;
-                    let data_at = next_buffer(&mut buffer_idx)?;
-                    self.read_strings_into::<u64>(arena, (offsets, data), offsets_at, data_at, rows.start, row_offset, count)?;
-                }
-                (AAMaker::Boolean { data, .. }, ArrowType::Boolean) => {
-                    let (offset, len) = next_buffer(&mut buffer_idx)?;
-                    if len < n_rows.div_ceil(8) {
-                        return Err(invalid_data("boolean buffer too short"));
-                    }
-                    self.read_bits_into(arena, data, offset, rows.start, row_offset, count)?;
-                }
-                (region, dtype) => {
-                    let values = match region {
-                        AAMaker::Primitive { data, .. } => data,
-                        #[cfg(feature = "datetime")]
-                        AAMaker::Temporal { data, .. } => data,
-                        AAMaker::Categorical { indices, .. } => indices,
-                        _ => {
-                            return Err(invalid_input(format!(
-                                "the region of column '{}' does not match its type {dtype:?}",
-                                field.name
-                            )));
-                        }
-                    };
-                    let (offset, len) = next_buffer(&mut buffer_idx)?;
-                    if count == 0 {
-                        continue;
-                    }
-                    // Fixed-width buffers hold one value per row of the batch
-                    let width = len / n_rows;
-                    if len % n_rows != 0 || !matches!(width, 1 | 2 | 4 | 8 | 16) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            format!("column '{}' of type {dtype:?} is not read into regions", field.name),
-                        ));
-                    }
-                    let target = arena
-                        .region_as_mut_slice::<u8>(values)
-                        .get_mut(row_offset * width..(row_offset + count) * width)
-                        .ok_or_else(|| invalid_input(format!("the region of column '{}' is too small", field.name)))?;
-                    self.source.read_at(target, offset + (rows.start * width) as u64)?;
-                }
-            }
+            let data = (0..data_buffer_count(&field.dtype)).map(|_| next_buffer(&mut buffer_idx)).collect::<io::Result<Vec<_>>>()?;
+            columns.push(ColumnBuffers { null_count: nodes.get(col_idx).null_count() as usize, null_mask, data });
         }
-        Ok(())
+        Ok((n_rows, columns))
     }
 
     /// Writes bits `from..from + count` of the bit-packed buffer at absolute
@@ -865,6 +1047,134 @@ impl FileTableReader {
         )?;
         Ok(table)
     }
+}
+
+/// Metadata of a file's single record batch, as read by
+/// [`FileTableReader::read_column_ranges`].
+#[cfg(feature = "arena")]
+struct BatchBuffers<'a> {
+    reader: &'a FileTableReader,
+    rows: usize,
+    columns: Vec<ColumnBuffers>,
+}
+
+/// Arena regions planned for one column of
+/// [`FileTableReader::read_column_ranges`], before they are reserved. Widths
+/// are in bytes.
+#[cfg(feature = "arena")]
+enum PlannedRegions {
+    Null,
+    Boolean,
+    /// String offsets of the given width, and the value bytes.
+    Strings(usize, usize),
+    Fixed(usize),
+    #[cfg(feature = "datetime")]
+    Temporal(usize, Dt),
+    /// Codes of the given width, and an empty array holding the dictionary
+    /// the codes refer to.
+    Categorical(usize, Array),
+}
+
+/// Returns the string value bytes held by the pieces of a string column,
+/// from the offsets at each piece's first and last row. `T` is the column's
+/// offset type.
+#[cfg(feature = "arena")]
+fn string_bytes<T: Integer>(
+    pieces: &[(&FileTableReader, usize, Range<usize>)],
+    batches: &[BatchBuffers<'_>],
+) -> io::Result<usize> {
+    let invalid_data = |reason: &str| io::Error::new(io::ErrorKind::InvalidData, reason.to_string());
+    let width = size_of::<T>();
+    let mut total = 0;
+    for (reader, column, rows) in pieces {
+        let batch = batches
+            .iter()
+            .find(|batch| std::ptr::eq(batch.reader, *reader))
+            .expect("each reader's batch is read before its pieces");
+        let (offsets_at, offsets_len) =
+            batch.columns[*column].data.first().copied().ok_or_else(|| invalid_data("a string column without offsets"))?;
+        if offsets_len < (rows.end + 1) * width {
+            return Err(invalid_data("string offsets too short"));
+        }
+        let mut bounds = [0usize; 2];
+        for (bound, row) in bounds.iter_mut().zip([rows.start, rows.end]) {
+            let mut bytes = [0u8; 8];
+            reader.source.read_at(&mut bytes[..width], offsets_at + (row * width) as u64)?;
+            *bound = u64::from_le_bytes(bytes) as usize;
+        }
+        total += bounds[1].checked_sub(bounds[0]).ok_or_else(|| invalid_data("string offsets decrease"))?;
+    }
+    Ok(total)
+}
+
+/// Returns an empty categorical array holding the longest dictionary among
+/// the files of a column's pieces, for the column's
+/// `AAMaker::SharedCategorical` region.
+///
+/// Returns `ErrorKind::InvalidData` when another file's dictionary is not a
+/// prefix of it, as that file's codes would refer to other values.
+#[cfg(feature = "arena")]
+fn shared_dictionary(field: &Field, pieces: &[(&FileTableReader, usize, Range<usize>)]) -> io::Result<Array> {
+    let dictionaries: Vec<CategoryManagerT> = pieces
+        .iter()
+        .filter_map(|(reader, column, _)| reader.dictionaries.get(reader.dictionaries.column_id(*column)?).cloned())
+        .collect();
+    let longest = dictionaries
+        .iter()
+        .max_by_key(|dictionary| dictionary.len())
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("column '{}' has no dictionary", field.name)))?;
+    let differ = || io::Error::new(io::ErrorKind::InvalidData, format!("the dictionaries of column '{}' differ", field.name));
+    macro_rules! shared {
+        ($variant:ident, $array:ident, $index:ty, $longest:expr) => {{
+            for dictionary in &dictionaries {
+                match dictionary {
+                    CategoryManagerT::$variant(dictionary) if dictionary.is_prefix_of($longest) => {}
+                    _ => return Err(differ()),
+                }
+            }
+            Ok(Array::TextArray(TextArray::$array(Arc::new(CategoricalArray {
+                data: Buffer::from(Vec64::<$index>::new()),
+                dictionary: $longest.clone(),
+                null_mask: None,
+            }))))
+        }};
+    }
+    match &longest {
+        #[cfg(feature = "default_categorical_8")]
+        CategoryManagerT::U8(longest) => shared!(U8, Categorical8, u8, longest),
+        #[cfg(feature = "extended_categorical")]
+        CategoryManagerT::U16(longest) => shared!(U16, Categorical16, u16, longest),
+        CategoryManagerT::U32(longest) => shared!(U32, Categorical32, u32, longest),
+        #[cfg(feature = "extended_categorical")]
+        CategoryManagerT::U64(longest) => shared!(U64, Categorical64, u64, longest),
+    }
+}
+
+/// Buffers of one column of a record batch, as absolute offsets and lengths
+/// in the file or object.
+#[cfg(feature = "arena")]
+struct ColumnBuffers {
+    null_count: usize,
+    null_mask: Option<(u64, usize)>,
+    data: Vec<(u64, usize)>,
+}
+
+/// Returns the value width of a fixed-width column from its buffer of `len`
+/// bytes holding `n_rows` values.
+///
+/// Returns `ErrorKind::Unsupported` when the buffer does not divide into
+/// values of 1, 2, 4, 8 or 16 bytes, for example for interval columns.
+#[cfg(feature = "arena")]
+fn fixed_width_of(len: usize, n_rows: usize, field: &Field) -> io::Result<usize> {
+    let width = len.checked_div(n_rows).unwrap_or(0);
+    if n_rows == 0 || len % n_rows != 0 || !matches!(width, 1 | 2 | 4 | 8 | 16) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("column '{}' of type {:?} is not read into regions", field.name, field.dtype),
+        ));
+    }
+    Ok(width)
 }
 
 /// Size of the stack chunks that null masks and boolean values are read
@@ -1311,6 +1621,58 @@ mod tests {
 
         for (restored, expected) in restored.cols.iter().zip(&expected.cols) {
             for row in 0..n_rows {
+                let null = |array: &Array| array.null_mask().is_some_and(|mask| !mask.get(row));
+                assert_eq!(null(&restored.array), null(&expected.array), "null of {} at row {row}", expected.field.name);
+                assert_eq!(
+                    restored.array.value_to_string(row),
+                    expected.array.value_to_string(row),
+                    "{} at row {row}",
+                    expected.field.name
+                );
+            }
+        }
+    }
+
+    // Builds a table from row ranges of two files, taken out of file order,
+    // and compares it with a table built from the same rows.
+    #[cfg(feature = "arena")]
+    #[tokio::test]
+    async fn read_column_ranges_assembles_one_table_from_pieces_of_several_files() {
+        let first_rows: Vec<usize> = (0..10).collect();
+        let second_rows: Vec<usize> = (10..15).collect();
+        let mut readers = Vec::new();
+        let mut temps = Vec::new();
+        for rows in [&first_rows, &second_rows] {
+            let table = region_table(rows);
+            let schema: Vec<Field> = table.schema().iter().map(|field| (**field).clone()).collect();
+            let temp = NamedTempFile::new().unwrap();
+            let path = temp.path().to_str().unwrap().to_string();
+            write_tables_to_file(&path, &[table], schema).await.unwrap();
+            readers.push(FileTableReader::open(&path).unwrap());
+            temps.push(temp);
+        }
+        let (first, second) = (&readers[0], &readers[1]);
+
+        // Row ranges in payload order, each a file index and its rows
+        let order = [(1usize, 1usize..4usize), (0, 2..9), (1, 0..1)];
+        let expected_rows: Vec<usize> =
+            order.iter().flat_map(|(file, rows)| rows.clone().map(move |row| file * 10 + row)).collect();
+        let expected = region_table(&expected_rows);
+
+        let fields: Vec<Field> = first.schema().iter().map(|field| (**field).clone()).collect();
+        let columns: Vec<Vec<(&FileTableReader, usize, Range<usize>)>> = (0..fields.len())
+            .map(|column| {
+                order
+                    .iter()
+                    .map(|(file, rows)| (if *file == 0 { first } else { second }, column, rows.clone()))
+                    .collect()
+            })
+            .collect();
+        let restored = FileTableReader::read_column_ranges("pieces", &fields, &columns).unwrap();
+
+        assert_eq!(restored.n_rows, expected_rows.len());
+        for (restored, expected) in restored.cols.iter().zip(&expected.cols) {
+            for row in 0..expected_rows.len() {
                 let null = |array: &Array| array.null_mask().is_some_and(|mask| !mask.get(row));
                 assert_eq!(null(&restored.array), null(&expected.array), "null of {} at row {row}", expected.field.name);
                 assert_eq!(
