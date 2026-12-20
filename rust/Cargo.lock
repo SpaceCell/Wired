@@ -2200,7 +2200,9 @@ checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
 
 [[package]]
 name = "minarrow"
-version = "0.19.0"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae5e867f44b216d8f818ab62a9566fbd5db42ac82f050854fb6e8585e113b787"
 dependencies = [
  "arrow",
  "arrow-schema",

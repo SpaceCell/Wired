@@ -33,7 +33,7 @@ pub trait ParallelTransportWriter {
     ///
     /// Pass `Some(pairs)` to attach custom metadata to the Arrow IPC record
     /// batch message, or `None` to omit caller-supplied metadata. Ordered writers
-    /// always append a sequence ID. Reserve [`SEQ_ID_META_KEY`] for that ID.
+    /// always append a sequence ID. Reserve the `ls.seq_id` metadata key for that ID.
     fn write_table(
         &mut self,
         table: impl Into<TableV> + Send,

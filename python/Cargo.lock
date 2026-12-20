@@ -967,7 +967,6 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 name = "lightstream"
 version = "0.8.0"
 dependencies = [
- "base64 0.22.1",
  "bytes",
  "fast-float2",
  "flatbuffers",
@@ -1059,7 +1058,9 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "minarrow"
-version = "0.19.0"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae5e867f44b216d8f818ab62a9566fbd5db42ac82f050854fb6e8585e113b787"
 dependencies = [
  "log",
  "num-traits",
@@ -1069,7 +1070,9 @@ dependencies = [
 
 [[package]]
 name = "minarrow-pyo3"
-version = "0.19.0"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f1cc97a7a500d64af855a296a917e6ba963f7373f9062d454a9248f8719c4a4"
 dependencies = [
  "minarrow",
  "pyo3",

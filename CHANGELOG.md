@@ -45,6 +45,10 @@ Notable changes are recorded from 0.5.0 onward.
 - The Parquet writer no longer panics on null columns or empty tables. Dictionary-encoded columns are now written correctly when a short sequence of values is followed by a long repeated run, which previously caused readers to decode extra values.
 - `TableStreamWriter::finish` now writes the Stream protocol end-of-stream marker when no tables have been written. Empty streams previously didn't produce any bytes, which `TableReader` rejected as truncated.
 
+### Maintenance
+
+- Minarrow has been upgraded to 0.20.0.
+
 ## v0.8.0 27 Oct 2026
 
 ### Enhancements
