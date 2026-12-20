@@ -19,7 +19,7 @@ Notable changes are recorded from 0.5.0 onward.
 - Added blocking WebSocket TLS support under the `tls` feature. `SyncWebSocketTransport`, `SyncWebSocketTableReader` and `SyncWebSocketTableWriter` provide `connect_tls` and `accept_tls`. The transport uses `rustls` and exposes `SyncTlsReadHalf` and `SyncTlsWriteHalf`.
 - Re-exported `rustls` and `rustls_pki_types` under the `tls` feature so callers can build TLS configurations using Lightstream's dependency versions.
 - Arrow IPC readers now share categorical dictionaries across record batches within a stream or file.
-- Added arena-backed Arrow IPC file reads under the `arena` feature. `FileTableReader::read_batch_into` reads a record batch into a reusable, caller-provided `StreamArena`, where uncompressed buffers can be shared with the returned table. `FileTableReader::read_column_ranges` assembles a table from column ranges across files that each contain one uncompressed record batch. For each categorical column, all source dictionaries must be prefixes of the largest dictionary, which the output column shares.
+- Added arena-backed Arrow IPC file reads under the `arena` feature.
 - Added `enums::Format` for Arrow IPC, Parquet, CSV and JSON. Use `Format::parse_name` for a format name and `Format::infer` for a file path.
 - `StdinTableReader` reads CSV and NDJSON from stdin in addition to Arrow IPC, via `csv`, `ndjson` and `for_format`. Text decoding runs on a dedicated thread.
 - `StdoutTableWriter` writes CSV and NDJSON to stdout in addition to Arrow IPC, via `csv`, `ndjson` and `for_format`. 
