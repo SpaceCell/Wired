@@ -41,6 +41,8 @@ use crate::models::streams::stream_arena::StreamArena;
 use crate::models::decoders::ipc::parser::{
     IpcDictionaries, convert_fb_field_to_arrow, decode_record_batch, handle_dictionary_batch,
 };
+#[cfg(feature = "arena")]
+use crate::models::decoders::ipc::parser::data_buffer_count;
 use crate::models::decoders::limits::DecodeLimits;
 use crate::models::readers::ipc::window::window_table;
 use crate::models::readers::object_storage::StorageSource;
@@ -385,7 +387,9 @@ impl FileTableReader {
     /// regions, at row `row_offset` of each column's regions.
     ///
     /// `regions` holds one entry per schema field, as `Table::from_arena`
-    /// reads them, sized for the caller's total rows. The batch metadata is
+    /// reads them, sized for the caller's total rows. A `None` region skips
+    /// its column, allowing callers to assemble a table from columns held in
+    /// different files or at different row ranges. The batch metadata is
     /// read first, and each column buffer's bytes for the requested rows are
     /// then read from the file or object straight into the regions, through
     /// positional reads or one ranged request per buffer. Reading a table's
@@ -414,7 +418,7 @@ impl FileTableReader {
         idx: usize,
         rows: Range<usize>,
         arena: &mut Arena,
-        regions: &[AAMaker],
+        regions: &[Option<AAMaker>],
         row_offset: usize,
     ) -> io::Result<()> {
         let invalid_input = |reason: String| io::Error::new(io::ErrorKind::InvalidInput, reason);
@@ -492,6 +496,11 @@ impl FileTableReader {
                     next_buffer(&mut buffer_idx)?;
                 }
                 None
+            };
+            // Skip columns without a region, stepping past their buffers
+            let Some(region) = region else {
+                buffer_idx += data_buffer_count(&field.dtype);
+                continue;
             };
             let mask = match region {
                 AAMaker::Primitive { mask, .. }
@@ -1186,7 +1195,7 @@ mod tests {
             Array::TextArray(TextArray::Categorical32(array)) => Vec64::from(array.unique_values().to_vec()),
             other => panic!("a categorical column, found {other:?}"),
         };
-        let regions = vec![
+        let regions: Vec<Option<AAMaker>> = [
             AAMaker::Primitive { data: arena.reserve_slice::<i32>(n_rows), mask: mask(&mut arena) },
             AAMaker::Primitive { data: arena.reserve_slice::<i64>(n_rows), mask: None },
             AAMaker::Primitive { data: arena.reserve_slice::<f64>(n_rows), mask: mask(&mut arena) },
@@ -1197,7 +1206,10 @@ mod tests {
             },
             AAMaker::Boolean { data: arena.reserve_slice::<u8>(mask_bytes), mask: mask(&mut arena) },
             AAMaker::Categorical { indices: arena.reserve_slice::<u32>(n_rows), mask: None, unique_values: dictionary },
-        ];
+        ]
+        .into_iter()
+        .map(Some)
+        .collect();
 
         let mut row_offset = 0;
         for (batch, rows) in pieces {
@@ -1205,6 +1217,7 @@ mod tests {
             row_offset += rows.len();
         }
         let table_schema = reader.schema().to_vec();
+        let regions: Vec<AAMaker> = regions.into_iter().flatten().collect();
         let restored = Table::from_arena("regions", &table_schema, arena, regions, n_rows);
 
         for (restored, expected) in restored.cols.iter().zip(&expected.cols) {
@@ -1239,6 +1252,77 @@ mod tests {
         assert_pieces_assemble(40_000, &[(1, 3..37_005), (0, 5..30_005), (0, 39_990..40_000)]).await;
     }
 
+    // Two calls each read alternate columns of the same rows. The first call
+    // passes over the string column's offsets and values before reading the
+    // boolean column.
+    #[cfg(feature = "arena")]
+    #[tokio::test]
+    async fn read_batch_into_reads_only_the_columns_with_regions() {
+        use minarrow::{AAMaker, Arena, TextArray};
+
+        let source: Vec<usize> = (0..10).collect();
+        let table = region_table(&source);
+        let schema: Vec<Field> = table.schema().iter().map(|field| (**field).clone()).collect();
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path().to_str().unwrap().to_string();
+        write_tables_to_file(&path, &[table], schema).await.unwrap();
+        let reader = FileTableReader::open(&path).unwrap();
+
+        let rows = 3usize..9usize;
+        let n_rows = rows.len();
+        let expected = region_table(&rows.clone().collect::<Vec<_>>());
+        let text_bytes: usize = rows.clone().filter_map(|row| region_row(row).3).map(|text| text.len()).sum();
+        let mask_bytes = n_rows.div_ceil(8);
+        let mut arena = Arena::with_capacity(64 * 16 + n_rows * 64 + text_bytes + 64 * 16);
+        let mask = |arena: &mut Arena| Some(arena.reserve_slice::<u8>(mask_bytes));
+        let dictionary = match &reader.read_batch(0).unwrap().cols[5].array {
+            Array::TextArray(TextArray::Categorical32(array)) => Vec64::from(array.unique_values().to_vec()),
+            other => panic!("a categorical column, found {other:?}"),
+        };
+        let mut regions: Vec<Option<AAMaker>> = [
+            AAMaker::Primitive { data: arena.reserve_slice::<i32>(n_rows), mask: mask(&mut arena) },
+            AAMaker::Primitive { data: arena.reserve_slice::<i64>(n_rows), mask: None },
+            AAMaker::Primitive { data: arena.reserve_slice::<f64>(n_rows), mask: mask(&mut arena) },
+            AAMaker::String {
+                offsets: arena.reserve_slice::<u32>(n_rows + 1),
+                data: arena.reserve_slice::<u8>(text_bytes),
+                mask: mask(&mut arena),
+            },
+            AAMaker::Boolean { data: arena.reserve_slice::<u8>(mask_bytes), mask: mask(&mut arena) },
+            AAMaker::Categorical { indices: arena.reserve_slice::<u32>(n_rows), mask: None, unique_values: dictionary },
+        ]
+        .into_iter()
+        .map(Some)
+        .collect();
+
+        for parity in [0, 1] {
+            let mut call: Vec<Option<AAMaker>> =
+                regions.iter_mut().enumerate().map(|(column, region)| if column % 2 == parity { region.take() } else { None }).collect();
+            reader.read_batch_into(0, rows.clone(), &mut arena, &call, 0).unwrap();
+            for (column, region) in call.iter_mut().enumerate() {
+                if region.is_some() {
+                    regions[column] = region.take();
+                }
+            }
+        }
+        let table_schema = reader.schema().to_vec();
+        let regions: Vec<AAMaker> = regions.into_iter().flatten().collect();
+        let restored = Table::from_arena("regions", &table_schema, arena, regions, n_rows);
+
+        for (restored, expected) in restored.cols.iter().zip(&expected.cols) {
+            for row in 0..n_rows {
+                let null = |array: &Array| array.null_mask().is_some_and(|mask| !mask.get(row));
+                assert_eq!(null(&restored.array), null(&expected.array), "null of {} at row {row}", expected.field.name);
+                assert_eq!(
+                    restored.array.value_to_string(row),
+                    expected.array.value_to_string(row),
+                    "{} at row {row}",
+                    expected.field.name
+                );
+            }
+        }
+    }
+
     /// Rows outside the batch and regions too small for the rows are
     /// refused.
     #[cfg(feature = "arena")]
@@ -1254,7 +1338,7 @@ mod tests {
         let reader = FileTableReader::open(&path).unwrap();
 
         let mut arena = Arena::with_capacity(256);
-        let regions = vec![AAMaker::Primitive { data: arena.reserve_slice::<i32>(2), mask: None }];
+        let regions = vec![Some(AAMaker::Primitive { data: arena.reserve_slice::<i32>(2), mask: None })];
         let outside = reader.read_batch_into(0, 2..4, &mut arena, &regions, 0).unwrap_err();
         assert_eq!(outside.kind(), std::io::ErrorKind::InvalidInput);
         let small = reader.read_batch_into(0, 0..3, &mut arena, &regions, 0).unwrap_err();
