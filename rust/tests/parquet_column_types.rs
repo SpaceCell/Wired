@@ -20,9 +20,13 @@
 #[cfg(feature = "parquet")]
 mod parquet_column_types_tests {
     use std::fs::File;
-    use std::io::{BufReader, Cursor, Seek, SeekFrom};
+    #[cfg(all(feature = "datetime", feature = "decimal", feature = "extended_numeric_types", feature = "extended_categorical"))]
+    use std::io::BufReader;
+    use std::io::{Cursor, Seek, SeekFrom};
 
-    use lightstream::models::readers::parquet::{load_parquet_table, load_parquet_table_cols};
+    use lightstream::models::readers::parquet::load_parquet_table;
+    #[cfg(all(feature = "datetime", feature = "decimal", feature = "extended_numeric_types", feature = "extended_categorical"))]
+    use lightstream::models::readers::parquet::load_parquet_table_cols;
     use lightstream::models::writers::parquet::write_parquet_table;
     use minarrow::ffi::arrow_dtype::CategoricalIndexType;
     #[cfg(feature = "datetime")]
@@ -392,6 +396,7 @@ mod parquet_column_types_tests {
     }
 
     /// Read a pyarrow fixture, keeping the columns of the enabled features.
+    #[cfg(all(feature = "datetime", feature = "decimal", feature = "extended_numeric_types", feature = "extended_categorical"))]
     fn read_pyarrow_fixture(name: &str, expected: &Table) -> Table {
         let path = format!("{}/pyarrow-roundtrip/{name}", env!("CARGO_MANIFEST_DIR"));
         let file = File::open(&path).unwrap_or_else(|e| panic!("open {path}: {e}"));
@@ -528,13 +533,18 @@ mod parquet_column_types_tests {
         }
     }
 
+    // The PyArrow fixtures hold a column of every type, and their Arrow
+    // schema decodes only in builds with every type enabled. Other builds read
+    // the Parquet schema, which does not distinguish large strings.
     #[test]
+    #[cfg(all(feature = "datetime", feature = "decimal", feature = "extended_numeric_types", feature = "extended_categorical"))]
     fn reads_pyarrow_columns_of_every_type_with_nulls() {
         let expected = all_types_table(N_ROWS, true);
         assert_same_columns(&expected, &read_pyarrow_fixture("pyarrow_all_types.parquet", &expected));
     }
 
     #[test]
+    #[cfg(all(feature = "datetime", feature = "decimal", feature = "extended_numeric_types", feature = "extended_categorical"))]
     fn reads_pyarrow_columns_of_every_type_without_nulls() {
         let expected = all_types_table(N_ROWS, false);
         assert_same_columns(
@@ -544,6 +554,7 @@ mod parquet_column_types_tests {
     }
 
     #[test]
+    #[cfg(all(feature = "datetime", feature = "decimal", feature = "extended_numeric_types", feature = "extended_categorical"))]
     fn reads_pyarrow_columns_of_every_type_with_no_rows() {
         let expected = all_types_table(0, true);
         assert_same_columns(
