@@ -95,8 +95,21 @@ impl RegionBytes<'_> {
                 }
             }
             RegionBytes::Bits(bits, offset, len) => {
-                for byte in Bitmask::window_bytes(bits, *offset, *len) {
-                    out.push(byte);
+                // The window's bytes are zipped into a stack chunk and appended
+                // a chunk at a time, which keeps the byte loop free of
+                // per-byte capacity checks
+                let mut bytes = Bitmask::window_bytes(bits, *offset, *len);
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let mut filled = 0;
+                    for (slot, byte) in chunk.iter_mut().zip(&mut bytes) {
+                        *slot = byte;
+                        filled += 1;
+                    }
+                    out.extend_from_slice(&chunk[..filled]);
+                    if filled < chunk.len() {
+                        break;
+                    }
                 }
             }
         }
