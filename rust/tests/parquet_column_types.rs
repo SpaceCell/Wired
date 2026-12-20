@@ -533,9 +533,6 @@ mod parquet_column_types_tests {
         }
     }
 
-    // The PyArrow fixtures hold a column of every type, and their Arrow
-    // schema decodes only in builds with every type enabled. Other builds read
-    // the Parquet schema, which does not distinguish large strings.
     #[test]
     #[cfg(all(feature = "datetime", feature = "decimal", feature = "extended_numeric_types", feature = "extended_categorical"))]
     fn reads_pyarrow_columns_of_every_type_with_nulls() {
