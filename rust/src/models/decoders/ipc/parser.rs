@@ -1473,7 +1473,7 @@ pub(crate) fn data_buffer_count(dtype: &ArrowType) -> usize {
 /// decompression corrections map rather than from the flatbuffer metadata.
 /// This is used for compressed record batches where the metadata references
 /// compressed positions.
-fn consume_buffer(
+pub(crate) fn consume_buffer(
     buffers: &Vector<'_, Buffer>,
     buffer_idx: &mut usize,
     body_start: usize,
@@ -1651,7 +1651,7 @@ fn extract_null_mask(
 }
 
 /// Create a numeric Array from a SharedBuffer slice.
-fn make_numeric_array(
+pub(crate) fn make_numeric_array(
     dtype: &ArrowType,
     data: SharedBuffer,
     null_mask: Option<Bitmask>,
@@ -1728,7 +1728,7 @@ fn make_numeric_array(
 }
 
 /// Builds a categorical array that shares the supplied dictionary.
-fn make_categorical_array(
+pub(crate) fn make_categorical_array(
     idx_ty: &CategoricalIndexType,
     idx_data: SharedBuffer,
     dictionary: &CategoryManagerT,
