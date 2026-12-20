@@ -302,7 +302,7 @@ mod tests {
             4,
         );
 
-        writer.write(tbl.clone()).unwrap();
+        writer.write(tbl.clone(), None).unwrap();
         writer.finish().unwrap();
 
         let mut file = StdFile::create(&path).unwrap();
@@ -535,7 +535,7 @@ mod tests {
             4,
         );
 
-        writer.write(tbl.clone()).unwrap();
+        writer.write(tbl.clone(), None).unwrap();
         writer.finish().unwrap();
 
         // Write to temp file
