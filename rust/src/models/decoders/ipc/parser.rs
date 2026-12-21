@@ -1055,15 +1055,10 @@ fn parse_dictionary_strings(
 ) -> io::Result<Vec64<String>> {
     let offset_size = std::mem::size_of::<u32>();
     let count = offs_slice.len() / offset_size;
-    // The Arrow columnar format stores N+1 offsets for N strings, so a valid
-    // buffer holds at least 2 - one string plus the final total-length
-    // offset. The guard also stops `count - 1` from underflowing to
-    // usize::MAX and blowing up Vec64::with_capacity.
+    // Arrow stores N+1 offsets for N strings. Empty dictionaries have one
+    // zero offset, or none when the writer omits the offsets buffer.
     if count < 2 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "dictionary batch offset count < 2",
-        ));
+        return Ok(Vec64::new());
     }
     // Bound the per-batch entry count before allocating.
     limits.check(count - 1, limits.max_dictionary_entries, "dictionary entries")?;
@@ -2382,15 +2377,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_parse_dictionary_strings_too_few_offsets() {
-        // Only one offset - need at least 2
-        let offsets = 0u32.to_le_bytes().to_vec();
-
-        let result = parse_dictionary_strings(&offsets, b"", DecodeLimits::default());
-        assert!(result.is_err());
-    }
-
     // -- handle_dictionary_batch delta tests ----------------------------------
     // The encoder does not emit delta dictionaries, so we test the handler
     // directly by building flatbuffer DictionaryBatch payloads.
@@ -2863,17 +2849,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_dictionary_strings_rejects_u32_count_below_two() {
-        // The u32-offset branch needs at least two offsets (one + sentinel).
-        // A peer that hands us a single u32 offset would otherwise underflow
-        // `count - 1` to usize::MAX.
-        let offsets = [0u8; 4];
-        let data = b"abc";
-        let err = parse_dictionary_strings(&offsets, data, DecodeLimits::default())
-            .err()
-            .expect("count = 1 in the u32 path must surface as Err");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("offset count < 2"));
+    fn parse_dictionary_strings_reads_zero_or_one_offset_as_an_empty_dictionary() {
+        let one_offset = [0u8; 4];
+        let values = parse_dictionary_strings(&one_offset, &[], DecodeLimits::default())
+            .expect("a single zero offset is an empty dictionary");
+        assert!(values.is_empty());
+        let values = parse_dictionary_strings(&[], &[], DecodeLimits::default())
+            .expect("an empty offsets buffer is an empty dictionary");
+        assert!(values.is_empty());
     }
 
     fn build_minimal_record_batch_bytes(node_length: i64, buffers: &[fbm::Buffer]) -> Vec<u8> {

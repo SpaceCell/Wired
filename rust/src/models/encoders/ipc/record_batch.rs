@@ -185,6 +185,17 @@ pub(crate) fn compute_body_layout<'a, B: StreamBuffer>(
         let nullable = field.nullable;
         let (array, offset, len) = col.as_tuple_ref();
         let null_count = col.null_count();
+        // Non-nullable fields are written without a null mask, which would
+        // turn their nulls into values on read.
+        if !nullable && null_count > 0 && !matches!(array, Array::Null) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "column '{}' holds {} null(s), and its field is not nullable",
+                    field.name, null_count
+                ),
+            ));
+        }
 
         match array {
             Array::NumericArray(num) => {
