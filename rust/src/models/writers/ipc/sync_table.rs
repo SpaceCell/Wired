@@ -376,4 +376,44 @@ mod tests {
         writer.finish().unwrap();
         writer.finish().unwrap();
     }
+
+    #[test]
+    fn non_nullable_fields_holding_nulls_are_refused() {
+        use minarrow::{Array, ArrowType, Bitmask, FieldArray, IntegerArray, NumericArray};
+        use std::sync::Arc;
+
+        let file = NamedTempFile::new().unwrap();
+        let mut values = IntegerArray::<i64>::from_slice(&[1, 2, 3]);
+        values.null_mask = Some(Bitmask::from_bools(&[true, false, true]));
+        let field = Field::new("n", ArrowType::Int64, false, None);
+        let column = FieldArray::new(field.clone(), Array::NumericArray(NumericArray::Int64(Arc::new(values))));
+        let table = Table::new("t", Some(vec![column]));
+
+        let error = write_tables_to_file_sync(file.path(), std::slice::from_ref(&table), vec![field])
+            .expect_err("nulls in a non-nullable field are refused");
+        assert!(error.to_string().contains("not nullable"), "{error}");
+    }
+
+    #[test]
+    fn empty_categorical_columns_round_trip() {
+        use crate::models::readers::ipc::file_table::FileTableReader;
+        use minarrow::{Array, CategoricalArray, FieldArray, TextArray};
+        use std::sync::Arc;
+
+        let file = NamedTempFile::new().unwrap();
+        let path = file.path().to_path_buf();
+        let column = FieldArray::from_arr(
+            "c",
+            Array::TextArray(TextArray::Categorical32(Arc::new(CategoricalArray::<u32>::from_vec(Vec::new(), None)))),
+        );
+        let table = Table::new("t", Some(vec![column]));
+        let schema: Vec<Field> = table.cols.iter().map(|c| (*c.field).clone()).collect();
+
+        write_tables_to_file_sync(&path, std::slice::from_ref(&table), schema).unwrap();
+
+        let got = FileTableReader::open(&path).unwrap().load_table().unwrap();
+        assert_eq!(got.n_rows, 0);
+        assert_eq!(got.cols.len(), 1);
+        assert_eq!(got.cols[0].field.dtype, table.cols[0].field.dtype);
+    }
 }

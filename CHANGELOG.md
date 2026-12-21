@@ -44,6 +44,8 @@ Notable changes are recorded from 0.5.0 onward.
 - Corrected the TLS documentation for `WebSocketTableReader` and `WebSocketTableWriter`. Their `connect` methods reject `wss://` URLs with `io::ErrorKind::InvalidInput`. Use `connect_tls` with a caller-supplied `rustls::ClientConfig` for `wss://` connections.
 - The Parquet writer no longer panics on null columns or empty tables. Dictionary-encoded columns are now written correctly when a short sequence of values is followed by a long repeated run, which previously caused readers to decode extra values.
 - `TableStreamWriter::finish` now writes the Stream protocol end-of-stream marker when no tables have been written. Empty streams previously didn't produce any bytes, which `TableReader` rejected as truncated.
+- Arrow IPC readers now read empty categorical columns.
+- The Arrow IPC and Parquet writers now return an error when a non-nullable field contains nulls.
 
 ### Maintenance
 

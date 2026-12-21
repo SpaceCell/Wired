@@ -100,6 +100,14 @@ pub fn write_parquet_table<W: Write + Seek>(
         logical_type: None,
     });
     for (i, c) in table.cols.iter().enumerate() {
+        // REQUIRED columns have no definition levels and cannot store nulls.
+        if !c.field.nullable && c.field.dtype != ArrowType::Null && c.array.null_count() > 0 {
+            return Err(IoError::InputDataError(format!(
+                "column '{}' holds {} null(s), and its field is not nullable",
+                c.field.name,
+                c.array.null_count()
+            )));
+        }
         let (physical, logical) = arrow_type_to_parquet(&c.field.dtype)?;
         let (precision, scale, type_length) = decimal_schema_fields(&logical, physical);
         // Parquet requires an optional field to represent an all-null column.

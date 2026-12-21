@@ -638,4 +638,19 @@ mod parquet_nullable_roundtrip_tests {
         let table = all_types_table();
         assert_all_types(&roundtrip(&table, Some(Compression::Zstd)));
     }
+
+    #[test]
+    fn non_nullable_fields_holding_nulls_are_refused() {
+        let mut values = IntegerArray::<i64>::from_slice(&[1, 2, 3]);
+        values.null_mask = Some(Bitmask::from_bools(&[true, false, true]));
+        let column = FieldArray::new(
+            Field::new("n", ArrowType::Int64, false, None),
+            Array::NumericArray(NumericArray::Int64(std::sync::Arc::new(values))),
+        );
+        let table = Table::new("t".to_string(), Some(vec![column]));
+
+        let error = write_parquet_table(&table, Cursor::new(Vec::new()), None)
+            .expect_err("nulls in a non-nullable field are refused");
+        assert!(error.to_string().contains("not nullable"), "{error}");
+    }
 }
